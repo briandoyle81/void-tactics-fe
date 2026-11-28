@@ -90,6 +90,19 @@ export interface Web2GameDataView {
    * app/utils/claimedScoringTiles.ts). Absent on games from before this.
    */
   claimedScoringTiles?: { row: number; col: number }[];
+  /**
+   * Per ship id, the enemy ship that last damaged it (ShipBoardState.
+   * lastDamager): who gets the kill if it's destroyed, whatever move
+   * destroys it. Absent on games from before 2026-11-28.
+   */
+  lastDamagers?: Record<number, number>;
+  /**
+   * The heal cap (percent of max hull) in force when the game started
+   * (Game.healCapPercentAtStart); a later settings change doesn't touch
+   * games already running. Absent on older games, which use the current
+   * setting.
+   */
+  healCapPercentAtStart?: number;
 }
 
 /** Winner sentinel for a tied game (web2-native; see no-crossover rule — never a fake `0x...` address). */

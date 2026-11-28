@@ -83,6 +83,7 @@ export async function POST(req: NextRequest, { params }: Params) {
 
   const ship = await prisma.ship.findFirst({ where: { id: shipId, ownerId: userId! } });
   if (!ship) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  if (ship.destroyed || ship.recycled) return NextResponse.json({ error: "A destroyed ship can't be modified" }, { status: 409 });
   if (!ship.constructed) return NextResponse.json({ error: "Ship must be constructed before modifying" }, { status: 409 });
   if (ship.inFleet) return NextResponse.json({ error: "Cannot modify a ship that is in a fleet" }, { status: 409 });
 

@@ -1,6 +1,9 @@
 import { Attributes, Ship } from "../types/types";
 import { getRankConfig } from "./rankConfigCache";
 
+/** ShipAttributes.MIN_MOVEMENT: no ship moves fewer tiles, whatever its armor and shields. */
+export const MIN_MOVEMENT = 3;
+
 // ShipAttributes constants — mirrors the tables published onchain by
 // ignition/modules/DeployAndConfig.ts's setVariantAttributes calls
 // (docs/eth-global-remote/frontend-handoff-attributes-costs-and-ai-2026-09-21.md
@@ -275,7 +278,8 @@ export function calculateAttributesFromContracts(ship: Ship): Attributes {
     gunDamage: gunDamageWithRank,
     hullPoints,
     maxHullPoints,
-    movement: Math.max(1, movementWithRank),
+    // ShipAttributes.MIN_MOVEMENT (3 since the 2026-11-26 deploy), after the rank bonus.
+    movement: Math.max(MIN_MOVEMENT, movementWithRank),
     // Capped at 100% (matches the contract — every damage-reduction
     // consumer computes `baseDamage - (baseDamage * reduction) / 100`,
     // which underflows past 100).

@@ -4,6 +4,7 @@ import { calculateAttributesFromContractsWeb2 } from "../utils/shipAttributesCal
 import { getShipAttributeTablesByVariant } from "./getShipAttributeTables";
 import type { Web2GameDataView, Web2ShipPosition } from "../types/web2Game";
 import { defaultStartingPositionsForMap } from "./deploymentZoneWeb2";
+import { getWinEffectsSettings } from "./winEffectsWeb2";
 
 type FleetWithShips = {
   id: number;
@@ -41,7 +42,10 @@ export async function createGameFromLobby(
   const creatorShips = creatorFleet.shipIds.map((id) => dbShipToShip(shipMap.get(id)!));
   const joinerShips = joinerFleet.shipIds.map((id) => dbShipToShip(shipMap.get(id)!));
   const allShips = [...creatorShips, ...joinerShips];
-  const attributeTablesByVariant = await getShipAttributeTablesByVariant();
+  const [attributeTablesByVariant, winEffectsSettings] = await Promise.all([
+    getShipAttributeTablesByVariant(),
+    getWinEffectsSettings(),
+  ]);
   const allAttributes = allShips.map((ship) => {
     const attrs = calculateAttributesFromContractsWeb2(ship, attributeTablesByVariant);
     const damage = startingDamageByShipId?.get(ship.id) ?? 0;
@@ -110,6 +114,8 @@ export async function createGameFromLobby(
     joinerActiveShipIds:  joinerShips.map((s) => s.id),
     creatorMovedShipIds:  [],
     joinerMovedShipIds:   [],
+    // Game.healCapPercentAtStart: pinned now, so a settings change mid-game doesn't apply.
+    healCapPercentAtStart: winEffectsSettings.healCapPercent,
   };
 
   await prisma.$transaction(async (tx) => {

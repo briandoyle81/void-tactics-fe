@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { calculateAttributesFromContracts, getAttributeMaxima } from "../shipAttributesCalculator";
+import { calculateAttributesFromContracts, getAttributeMaxima, MIN_MOVEMENT } from "../shipAttributesCalculator";
 import { Ship } from "../../types/types";
 
 function makeShip(overrides: {
@@ -103,8 +103,9 @@ describe("calculateAttributesFromContracts — movement", () => {
   });
 
   it("heavy armor reduces movement by 2", () => {
-    const noArmor = calculateAttributesFromContracts(makeShip({ armor: 0 }));
-    const heavyArmor = calculateAttributesFromContracts(makeShip({ armor: 3 }));
+    // Speed 2 keeps the heavy-armor ship above the movement floor.
+    const noArmor = calculateAttributesFromContracts(makeShip({ armor: 0, speed: 2 }));
+    const heavyArmor = calculateAttributesFromContracts(makeShip({ armor: 3, speed: 2 }));
     // none-armor gives +1, heavy-armor gives -2 → net difference is -3
     expect(heavyArmor.movement).toBe(noArmor.movement - 3);
   });
@@ -115,12 +116,12 @@ describe("calculateAttributesFromContracts — movement", () => {
     expect(fast.movement).toBe(slow.movement + 2);
   });
 
-  it("movement is never negative", () => {
+  it("movement never drops below MIN_MOVEMENT (ShipAttributes, 3)", () => {
     // Worst case: missile launcher (-1) + heavy armor (-2, vs none +1 = net -3) + heavy shield (-1, vs none +1 = net -2)
     const attrs = calculateAttributesFromContracts(
       makeShip({ mainWeapon: 2, armor: 3, shields: 3, speed: 0 })
     );
-    expect(attrs.movement).toBeGreaterThanOrEqual(0);
+    expect(attrs.movement).toBe(MIN_MOVEMENT);
   });
 });
 

@@ -4,7 +4,7 @@ import { getMapTiles } from "./getMapTiles";
 import { buildMapGridsFromContractMap } from "../utils/mapGridUtils";
 import { hasLineOfSight, buildEnemyOccupiedGrid } from "../utils/gameGridRanges";
 import { computeMovementRange } from "../utils/gameGridRangesWeb2";
-import { ActionType, ScoringPosition } from "../types/types";
+import { ActionType, Attributes, ScoringPosition } from "../types/types";
 import { unclaimedScoringPositions } from "../utils/claimedScoringTiles";
 import type { Web2GameDataView, Web2LastMove } from "../types/web2Game";
 import { WEB2_TIE_SENTINEL } from "../types/web2Game";
@@ -22,11 +22,14 @@ import { getWinEffectsSettings } from "./winEffectsWeb2";
 import { AI_USER_ID } from "../config/aiUser";
 import { recordGameResult } from "./playerStatsWeb2";
 
-// Server-side turn-processing engine — ported from `explore-traditional`'s
-// `app/api/games/[id]/action/route.ts` (human-vs-human logic only; the
-// source branch's AI auto-move block was stripped entirely, see the plan).
-// Keeps the API route thin: the route does auth + request-shape parsing,
-// this module does everything else (load, validate, compute, persist).
+// Server-side turn-processing engine. The rules are the contracts' (Game.sol,
+// SpecialEffectsLib.sol and the effect resolvers): web3 is the source of
+// truth, and the 2026-11-28 parity audit (Steam Conversion TDD, section 3)
+// lists where this used to differ. resolveGameAction below applies one
+// validated move to a game state with no I/O, following Game.moveShip step
+// by step; applyGameAction does auth-free loading, validation and
+// persistence around it, and the kill credit and rewards that
+// ShipsRouter.setTimestampDestroyed pays onchain.
 
 export class GameActionError extends Error {
   constructor(
@@ -46,160 +49,472 @@ export interface GameActionInput {
   specialType?: number;
 }
 
-// Web2 counterpart to Game.healCapPercent — caps any heal effect (currently
-// just the Repair special; win-effect heals will route through this too
-// once wired) at `capPercent`% of max HP. Never heals below the ship's
-// current HP even if it's already past the cap.
-function applyHealCap(currentHp: number, desiredHp: number, maxHp: number, capPercent: number): number {
-  const clamped = Math.min(maxHp, desiredHp);
-  if (capPercent >= 100) return clamped;
-  const capValue = Math.floor((maxHp * capPercent) / 100);
-  return Math.max(currentHp, Math.min(clamped, capValue));
+// ---------------------------------------------------------------------------
+// Rules (pure)
+// ---------------------------------------------------------------------------
+
+/** What one move did, beyond the new state. */
+export interface ActionResolution {
+  state: Web2GameDataView;
+  /** The game ended on this move (Game.metadata.ended). */
+  ended: boolean;
+  /** The winner's user id, or WEB2_TIE_SENTINEL for a draw; null while the game goes on. */
+  winner: string | null;
+  /** Ships destroyed (not retreated or rammed off) on this move, in removal order. */
+  destroyed: number[];
 }
 
-function applyShootDamage(
-  state: Web2GameDataView,
-  attackerShipId: number,
-  targetShipId: number,
-): Web2GameDataView {
-  const attackerIdx = state.shipIds.findIndex((id) => id === attackerShipId);
-  const targetIdx = state.shipIds.findIndex((id) => id === targetShipId);
-  if (attackerIdx === -1 || targetIdx === -1) return state;
+/** One special or faction-ability effect, as an IEffectResolver returns it. */
+interface Effect {
+  shipId: number;
+  hullDelta: number;
+  reactorTimerDelta: number;
+  /** Where the ship moves afterward, if anywhere (Ram's rammer). */
+  relocate?: { row: number; col: number };
+  /** 1 = retreat (Ram's victim), 2 = destroy. */
+  removalKind?: 1 | 2;
+}
 
-  const newAttrs = [...state.shipAttributes];
-  const attackerAttrs = newAttrs[attackerIdx]!;
-  const targetAttrs = { ...newAttrs[targetIdx]! };
+interface Resolving {
+  st: Web2GameDataView;
+  ended: boolean;
+  winner: string | null;
+  destroyed: number[];
+}
 
-  const wasDisabled = targetAttrs.hullPoints === 0;
+function attrsOf(st: Web2GameDataView, shipId: number): Attributes | undefined {
+  const i = st.shipIds.indexOf(shipId);
+  return i === -1 ? undefined : st.shipAttributes[i];
+}
 
-  if (!wasDisabled) {
-    const baseDamage = attackerAttrs.gunDamage;
-    const reduction = targetAttrs.damageReduction;
-    // Applying a hit always deals a minimum of 1 (unlike the client's damage
-    // *preview*, which can show 0 — see calculateDamageWeb2.ts).
-    const damage = Math.max(1, baseDamage - Math.floor((baseDamage * reduction) / 100));
-    targetAttrs.hullPoints = Math.max(0, targetAttrs.hullPoints - damage);
-  }
+function setAttrs(r: Resolving, shipId: number, patch: Partial<Attributes>) {
+  const i = r.st.shipIds.indexOf(shipId);
+  if (i === -1) return;
+  const shipAttributes = [...r.st.shipAttributes];
+  shipAttributes[i] = { ...shipAttributes[i]!, ...patch };
+  r.st = { ...r.st, shipAttributes };
+}
 
-  // Shooting a ship that was already at 0 HP increments reactor timer; timer reaches 3 → ship destroyed
-  if (wasDisabled) {
-    targetAttrs.reactorCriticalTimer = (targetAttrs.reactorCriticalTimer || 0) + 1;
-  }
+function isCreatorShip(st: Web2GameDataView, shipId: number): boolean | undefined {
+  return st.shipPositions.find((p) => p.shipId === shipId)?.isCreator;
+}
 
-  newAttrs[targetIdx] = targetAttrs;
+/** Game._playerHasActiveShips: a ship of that side on the board with HP > 0 (its live bitmap). */
+function hasLiveShip(st: Web2GameDataView, creatorSide: boolean): boolean {
+  const ids = creatorSide ? st.creatorActiveShipIds : st.joinerActiveShipIds;
+  return ids.some((id) => (attrsOf(st, id)?.hullPoints ?? 0) > 0);
+}
 
-  let newCreatorActive = [...state.creatorActiveShipIds];
-  let newJoinerActive = [...state.joinerActiveShipIds];
-  let newPositions = state.shipPositions;
-  if (targetAttrs.reactorCriticalTimer >= 3) {
-    newCreatorActive = newCreatorActive.filter((id) => id !== targetShipId);
-    newJoinerActive = newJoinerActive.filter((id) => id !== targetShipId);
-    newPositions = newPositions.filter((p) => p.shipId !== targetShipId);
-  }
+/** Game._removeShipFromPlayerActiveShips: swap the last id into its place, then pop. */
+function swapPop(list: number[], id: number): number[] {
+  const i = list.indexOf(id);
+  if (i === -1) return list;
+  const out = [...list];
+  const last = out.pop()!;
+  if (i < out.length) out[i] = last;
+  return out;
+}
 
-  return { ...state, shipAttributes: newAttrs, shipPositions: newPositions, creatorActiveShipIds: newCreatorActive, joinerActiveShipIds: newJoinerActive };
+function endGame(r: Resolving, winner: string) {
+  if (r.ended) return;
+  r.ended = true;
+  r.winner = winner;
+}
+
+/** Game._endGameByScore: higher score wins; a tie is a draw. */
+function endGameByScore(r: Resolving) {
+  const { creatorScore, joinerScore, metadata } = r.st;
+  if (creatorScore === joinerScore) endGame(r, WEB2_TIE_SENTINEL);
+  else endGame(r, creatorScore > joinerScore ? metadata.creator : metadata.joiner);
 }
 
 /**
- * Adds `delta` to a ship's reactor-critical timer, removing it from the
- * game once it reaches 3 — shared by EMP (variant 1 slot 1, single target)
- * and Electric Storm (variant 2 slot 1, self-centered AoE). Status effect
- * code 1 is the same debuff marker both use for the client's icon.
+ * Game._checkGameEndCondition, run only when a ship leaves the board: a
+ * side with no live ship loses, and if neither has one it goes to score.
+ * A side down to disabled (0 HP) ships plays on until the next removal.
  */
-function applyReactorTimerDelta(
-  state: Web2GameDataView,
-  targetShipId: number,
-  delta: number,
-): Web2GameDataView {
-  const targetIdx = state.shipIds.findIndex((id) => id === targetShipId);
-  if (targetIdx === -1) return state;
-  const newAttrs = [...state.shipAttributes];
-  const targetAttrs = { ...newAttrs[targetIdx]! };
-  targetAttrs.reactorCriticalTimer = Math.max(0, (targetAttrs.reactorCriticalTimer || 0) + delta);
-  newAttrs[targetIdx] = targetAttrs;
-  if (targetAttrs.reactorCriticalTimer >= 3) {
-    return {
-      ...state,
-      shipAttributes: newAttrs,
-      shipPositions: state.shipPositions.filter((p) => p.shipId !== targetShipId),
-      creatorActiveShipIds: state.creatorActiveShipIds.filter((id) => id !== targetShipId),
-      joinerActiveShipIds: state.joinerActiveShipIds.filter((id) => id !== targetShipId),
+function checkGameEnd(r: Resolving) {
+  if (r.ended) return;
+  const creatorLive = hasLiveShip(r.st, true);
+  const joinerLive = hasLiveShip(r.st, false);
+  if (!creatorLive && !joinerLive) endGameByScore(r);
+  else if (!creatorLive) endGame(r, r.st.metadata.joiner);
+  else if (!joinerLive) endGame(r, r.st.metadata.creator);
+}
+
+/** Game._removeShipFromGame. */
+function removeShip(r: Resolving, shipId: number, isRetreat: boolean, checkEnd: boolean) {
+  r.st = {
+    ...r.st,
+    shipPositions: r.st.shipPositions.filter((p) => p.shipId !== shipId),
+    creatorActiveShipIds: swapPop(r.st.creatorActiveShipIds, shipId),
+    joinerActiveShipIds: swapPop(r.st.joinerActiveShipIds, shipId),
+    creatorMovedShipIds: r.st.creatorMovedShipIds.filter((id) => id !== shipId),
+    joinerMovedShipIds: r.st.joinerMovedShipIds.filter((id) => id !== shipId),
+  };
+  if (!isRetreat) r.destroyed.push(shipId);
+  if (checkEnd) checkGameEnd(r);
+}
+
+function setLastDamager(r: Resolving, shipId: number, damagerId: number) {
+  r.st = { ...r.st, lastDamagers: { ...(r.st.lastDamagers ?? {}), [shipId]: damagerId } };
+}
+
+/**
+ * SpecialEffectsLib._creditDamager: an enemy hit records the acting ship as
+ * the one to credit if this ship is destroyed; a ship's own side never takes
+ * the credit (friendly Flak or Storm, a rammer ticking itself).
+ */
+function creditDamager(r: Resolving, shipId: number, actingShipId: number) {
+  if (isCreatorShip(r.st, actingShipId) !== isCreatorShip(r.st, shipId)) {
+    setLastDamager(r, shipId, actingShipId);
+  }
+}
+
+/** A gun hit as Game applies it: gunDamage less damageReduction percent, rounded down. No minimum. */
+export function gunDamageAfterReduction(gunDamage: number, damageReduction: number): number {
+  return gunDamage - Math.floor((gunDamage * damageReduction) / 100);
+}
+
+/** Game._performShoot (range, line of sight and side are validated beforehand). */
+function performShoot(r: Resolving, shooterId: number, targetId: number) {
+  const shooter = attrsOf(r.st, shooterId);
+  const target = attrsOf(r.st, targetId);
+  if (!shooter || !target) return;
+  if (target.hullPoints === 0) {
+    const timer = target.reactorCriticalTimer + 1;
+    setAttrs(r, targetId, { reactorCriticalTimer: timer });
+    if (timer >= 3) removeShip(r, targetId, false, true);
+    return;
+  }
+  const damage = gunDamageAfterReduction(shooter.gunDamage, target.damageReduction);
+  if (damage >= target.hullPoints) {
+    setAttrs(r, targetId, { hullPoints: 0 });
+    setLastDamager(r, targetId, shooterId);
+  } else {
+    setAttrs(r, targetId, { hullPoints: target.hullPoints - damage });
+  }
+}
+
+/** SpecialEffectsLib._applyHullDelta. A heal never raises HP past `healCapPercent` of max, or lowers it. */
+function applyHullDelta(r: Resolving, shipId: number, delta: number, actingShipId: number, healCapPercent: number) {
+  const a = attrsOf(r.st, shipId);
+  if (!a) return;
+  if (delta < 0) {
+    const damage = -delta;
+    if (damage >= a.hullPoints) {
+      setAttrs(r, shipId, { hullPoints: 0 });
+      creditDamager(r, shipId, actingShipId);
+    } else {
+      setAttrs(r, shipId, { hullPoints: a.hullPoints - damage });
+    }
+  } else {
+    const cap = Math.floor((a.maxHullPoints * healCapPercent) / 100);
+    const capped = Math.min(a.hullPoints + delta, cap);
+    setAttrs(r, shipId, { hullPoints: Math.max(capped, a.hullPoints) });
+  }
+}
+
+/**
+ * SpecialEffectsLib.resolveAndApply plus Game._dispatchEffects: every
+ * effect's hull and reactor change, then the removals (end check deferred
+ * to the batch), then relocations, then one end check.
+ */
+function applyEffects(r: Resolving, actingShipId: number, effects: Effect[], healCapPercent: number) {
+  const removals: { shipId: number; kind: 1 | 2 }[] = [];
+  const relocations: { shipId: number; row: number; col: number }[] = [];
+  for (const e of effects) {
+    if (e.removalKind) {
+      removals.push({ shipId: e.shipId, kind: e.removalKind });
+      continue;
+    }
+    const a = attrsOf(r.st, e.shipId);
+    if (!a) continue;
+    if (e.reactorTimerDelta !== 0) {
+      creditDamager(r, e.shipId, actingShipId);
+      const timer = Math.max(0, a.reactorCriticalTimer + e.reactorTimerDelta);
+      if (timer >= 3) {
+        removals.push({ shipId: e.shipId, kind: 2 });
+        continue;
+      }
+      setAttrs(r, e.shipId, { reactorCriticalTimer: timer });
+    }
+    if (e.hullDelta !== 0) applyHullDelta(r, e.shipId, e.hullDelta, actingShipId, healCapPercent);
+    if (e.relocate) relocations.push({ shipId: e.shipId, ...e.relocate });
+  }
+  for (const { shipId, kind } of removals) removeShip(r, shipId, kind === 1, false);
+  for (const { shipId, row, col } of relocations) {
+    r.st = {
+      ...r.st,
+      shipPositions: r.st.shipPositions.map((p) => (p.shipId === shipId ? { ...p, position: { row, col } } : p)),
     };
   }
-  return { ...state, shipAttributes: newAttrs };
+  if (removals.length > 0) checkGameEnd(r);
+}
+
+/** On-board ships within `range` of a tile, in Game.getAllShipPositions order (creator side first). */
+function shipsWithin(st: Web2GameDataView, row: number, col: number, range: number): number[] {
+  const at = new Map(st.shipPositions.map((p) => [p.shipId, p.position]));
+  return [...st.creatorActiveShipIds, ...st.joinerActiveShipIds].filter((id) => {
+    const p = at.get(id);
+    return !!p && Math.abs(p.row - row) + Math.abs(p.col - col) <= range;
+  });
+}
+
+/** The effects a special resolver returns (EMP, Repair Drones, Flak, Electric Storm, Drone Swarm). */
+function specialEffects(
+  st: Web2GameDataView,
+  variant: number,
+  specialType: number,
+  shipId: number,
+  row: number,
+  col: number,
+  targetShipId: number,
+): Effect[] {
+  const config = getSpecialConfigWeb2(variant, specialType);
+  if (!config) return [];
+  const reduced = (id: number) => {
+    const dr = attrsOf(st, id)?.damageReduction ?? 0;
+    return config.strength - Math.floor((config.strength * dr) / 100);
+  };
+  if (variant !== 2 && specialType === 1) {
+    return [{ shipId: targetShipId, hullDelta: 0, reactorTimerDelta: config.strength }]; // EMP
+  }
+  if (variant !== 2 && specialType === 2) {
+    return [{ shipId: targetShipId, hullDelta: config.strength, reactorTimerDelta: 0 }]; // Repair Drones
+  }
+  if (variant !== 2 && specialType === 3) {
+    // Flak Array: every other ship in range, either side.
+    return shipsWithin(st, row, col, config.range)
+      .filter((id) => id !== shipId)
+      .map((id) => ({ shipId: id, hullDelta: -reduced(id), reactorTimerDelta: 0 }));
+  }
+  if (variant === 2 && specialType === 1) {
+    // Electric Storm: every ship in range, the caster included.
+    return shipsWithin(st, row, col, config.range).map((id) => ({
+      shipId: id,
+      hullDelta: 0,
+      reactorTimerDelta: Math.min(config.strength, 127),
+    }));
+  }
+  if (variant === 2 && specialType === 2) {
+    return [{ shipId: targetShipId, hullDelta: -reduced(targetShipId), reactorTimerDelta: 0 }]; // Drone Swarm
+  }
+  return [];
+}
+
+/** The effects of the ship's innate faction ability: RamResolver (variant 1) or RepairResolver (variant 2). */
+function factionAbilityEffects(st: Web2GameDataView, variant: number, shipId: number, targetShipId: number): Effect[] {
+  if (variant === 2) {
+    const { strength } = getFactionAbilityConfigWeb2(2);
+    return [{ shipId: targetShipId, hullDelta: strength ?? 0, reactorTimerDelta: 0 }];
+  }
+  const target = st.shipPositions.find((p) => p.shipId === targetShipId)?.position;
+  return [
+    { shipId: targetShipId, hullDelta: 0, reactorTimerDelta: 0, removalKind: 1 },
+    { shipId, hullDelta: 0, reactorTimerDelta: 1, relocate: target ? { ...target } : undefined },
+  ];
+}
+
+function shipHp(st: Web2GameDataView, shipId: number): number {
+  return attrsOf(st, shipId)?.hullPoints ?? 0;
+}
+
+/** Game._checkRoundComplete: every ship on the board has moved or is disabled. */
+function roundComplete(st: Web2GameDataView): boolean {
+  const done = (ids: number[], moved: number[]) => ids.every((id) => shipHp(st, id) === 0 || moved.includes(id));
+  return done(st.creatorActiveShipIds, st.creatorMovedShipIds) && done(st.joinerActiveShipIds, st.joinerMovedShipIds);
+}
+
+function hasUnmovedLiveShip(st: Web2GameDataView, creatorSide: boolean): boolean {
+  const ids = creatorSide ? st.creatorActiveShipIds : st.joinerActiveShipIds;
+  const moved = creatorSide ? st.creatorMovedShipIds : st.joinerMovedShipIds;
+  return ids.some((id) => shipHp(st, id) > 0 && !moved.includes(id));
 }
 
 /**
- * Reduces a ship's hull by `damage` (floored at 0). Distinct from
- * `applyShootDamage`: matches DroneSwarmResolver/FlakArrayResolver's
- * hullDelta path onchain, which never bumps the reactor-critical timer
- * even against an already-disabled (0 HP) target — that "keep shooting a
- * downed ship to finish it off" mechanic is specific to gun damage
- * (Game.sol's normal Shoot path), not special-effect hull damage.
+ * Game._switchTurnIfOtherPlayerHasShips: the turn passes if the other side
+ * has an unmoved live ship, or the side that just moved has no live ship.
  */
-function applySpecialHullDamage(
-  state: Web2GameDataView,
-  targetShipId: number,
-  damage: number,
-): Web2GameDataView {
-  const targetIdx = state.shipIds.findIndex((id) => id === targetShipId);
-  if (targetIdx === -1) return state;
-  const newAttrs = [...state.shipAttributes];
-  const targetAttrs = { ...newAttrs[targetIdx]! };
-  targetAttrs.hullPoints = Math.max(0, targetAttrs.hullPoints - damage);
-  newAttrs[targetIdx] = targetAttrs;
-  return { ...state, shipAttributes: newAttrs };
+function switchTurn(r: Resolving) {
+  const { creator, joiner } = r.st.metadata;
+  const creatorMoved = r.st.turnState.currentTurn === creator;
+  const otherHasUnmoved = hasUnmovedLiveShip(r.st, !creatorMoved);
+  const moverHasLive = hasLiveShip(r.st, creatorMoved);
+  if (otherHasUnmoved || !moverHasLive) {
+    r.st = { ...r.st, turnState: { ...r.st.turnState, currentTurn: creatorMoved ? joiner : creator } };
+  }
 }
 
-function checkWinConditions(state: Web2GameDataView): { winner: string | null; reason: string | null } {
-  if (state.creatorActiveShipIds.length === 0) {
-    return { winner: state.metadata.joiner, reason: "all_destroyed" };
+/**
+ * Game._handleEndOfRound: score the tiles live ships hold (a score past
+ * maxScore ends the game by score, before anything else), start the next
+ * round, then tick every disabled ship's reactor (one reaching 3 is
+ * destroyed, and the first removal that empties a side ends the game).
+ */
+function handleEndOfRound(r: Resolving, scoringTiles: ScoringPosition[], now: number) {
+  let creatorRoundPoints = 0;
+  let joinerRoundPoints = 0;
+  const claimed = [...(r.st.claimedScoringTiles ?? [])];
+  for (const tile of scoringTiles) {
+    if (tile.points <= 0) continue;
+    const pos = r.st.shipPositions.find(
+      (p) => p.position.row === tile.row && p.position.col === tile.col && (p.status ?? 0) === 0,
+    );
+    if (!pos || shipHp(r.st, pos.shipId) <= 0) continue;
+    if (r.st.creatorActiveShipIds.includes(pos.shipId)) creatorRoundPoints += tile.points;
+    else if (r.st.joinerActiveShipIds.includes(pos.shipId)) joinerRoundPoints += tile.points;
+    else continue;
+    if (tile.onlyOnce) claimed.push({ row: tile.row, col: tile.col });
   }
-  if (state.joinerActiveShipIds.length === 0) {
-    return { winner: state.metadata.creator, reason: "all_destroyed" };
+  if (claimed.length > (r.st.claimedScoringTiles?.length ?? 0)) {
+    r.st = { ...r.st, claimedScoringTiles: claimed };
   }
-  const creatorDone = state.creatorScore >= state.maxScore;
-  const joinerDone = state.joinerScore >= state.maxScore;
-  if (creatorDone && joinerDone) {
-    if (state.creatorScore > state.joinerScore) {
-      return { winner: state.metadata.creator, reason: "score" };
-    } else if (state.joinerScore > state.creatorScore) {
-      return { winner: state.metadata.joiner, reason: "score" };
-    } else {
-      return { winner: WEB2_TIE_SENTINEL, reason: "tie" };
+  if (creatorRoundPoints > 0 || joinerRoundPoints > 0) {
+    r.st = {
+      ...r.st,
+      creatorScore: r.st.creatorScore + creatorRoundPoints,
+      joinerScore: r.st.joinerScore + joinerRoundPoints,
+    };
+    if (r.st.creatorScore >= r.st.maxScore || r.st.joinerScore >= r.st.maxScore) {
+      endGameByScore(r);
+      return;
     }
   }
-  if (creatorDone) {
-    return { winner: state.metadata.creator, reason: "score" };
+
+  r.st = {
+    ...r.st,
+    creatorMovedShipIds: [],
+    joinerMovedShipIds: [],
+    turnState: { ...r.st.turnState, currentRound: r.st.turnState.currentRound + 1 },
+  };
+
+  // Game._incrementReactorCriticalTimerForZeroHPShips. Onchain the order is
+  // the zero-HP set's; here it's the active lists'. Live ships are what end
+  // a game, and a tick removes none, so the order only matters for which
+  // other wrecks are also destroyed when the first removal ends the game.
+  for (const id of [...r.st.creatorActiveShipIds, ...r.st.joinerActiveShipIds]) {
+    const a = attrsOf(r.st, id);
+    if (!a || a.hullPoints !== 0) continue;
+    const timer = a.reactorCriticalTimer + 1;
+    setAttrs(r, id, { reactorCriticalTimer: timer });
+    if (timer >= 3) {
+      removeShip(r, id, false, true);
+      if (r.ended) return;
+    }
   }
-  if (joinerDone) {
-    return { winner: state.metadata.joiner, reason: "score" };
-  }
-  return { winner: null, reason: null };
+
+  // Alternate who goes first each round.
+  const nextCreatorGoesFirst = !r.st.metadata.creatorGoesFirst;
+  r.st = {
+    ...r.st,
+    metadata: { ...r.st.metadata, creatorGoesFirst: nextCreatorGoesFirst },
+    turnState: {
+      ...r.st.turnState,
+      currentTurn: nextCreatorGoesFirst ? r.st.metadata.creator : r.st.metadata.joiner,
+      turnStartTime: now,
+    },
+  };
+}
+
+export interface ResolveActionParams {
+  /** The acting ship's faction (traits.variant): a special's slot means a different ability per faction. */
+  variant: number;
+  /** Heal cap for this game: Game.healCapPercentAtStart. */
+  healCapPercent: number;
+  /** This game's unclaimed scoring tiles, in map order. */
+  scoringTiles: ScoringPosition[];
+  now: number;
 }
 
 /**
- * Reject a move destination that isn't actually reachable, a shot whose
- * target is out of weapon range or lacks line of sight, a ram whose
- * destination isn't the target's own tile, a single-target special (EMP/
- * Repair Drones for variant 1, Drone Swarm for variant 2) whose target is
- * out of the special's range, and any attempt to activate a passive-only
- * special (variant 2's Additional Thruster — no onchain resolver either).
- * (Self-centered AoE specials — Flak Array/Electric Storm — need no
- * separate target-range check; their blast radius is self-contained,
- * computed server-side from the ship's own destination tile; see the
- * ActionType.Special case in applyGameAction.) Ram/special range
- * enforcement was intentionally deferred when this engine was first ported
- * (the source branch's handlers only ever validated ownership/team
- * constraints, never range) — closing that gap here since it let a ship
- * ram/special a target anywhere on the board regardless of position. Uses
- * the same shared `gameGridRangesWeb2.ts`/`hasLineOfSight` module the
- * client uses for range highlighting, and the same `specialConfigWeb2.ts`
- * range table the client reads — no duplicated/diverging logic.
+ * Game.moveShip for an already-validated move by the player whose turn it
+ * is: move, act, then end the round or pass the turn. No I/O.
+ */
+export function resolveGameAction(
+  state: Web2GameDataView,
+  input: GameActionInput,
+  params: ResolveActionParams,
+): ActionResolution {
+  const { shipId, row, col, actionType, targetShipId } = input;
+  const specialType = input.specialType ?? 0;
+  const { variant, healCapPercent, scoringTiles, now } = params;
+  const r: Resolving = { st: state, ended: false, winner: null, destroyed: [] };
+  const isCreator = state.metadata.creator === state.turnState.currentTurn;
+  const shipPos = state.shipPositions.find((p) => p.shipId === shipId)!;
+  const oldRow = shipPos.position.row;
+  const oldCol = shipPos.position.col;
+
+  if (actionType !== ActionType.Retreat) {
+    r.st = {
+      ...r.st,
+      shipPositions: r.st.shipPositions.map((p) => (p.shipId === shipId ? { ...p, position: { row, col } } : p)),
+    };
+    const movedKey = isCreator ? "creatorMovedShipIds" : "joinerMovedShipIds";
+    if (!r.st[movedKey].includes(shipId)) r.st = { ...r.st, [movedKey]: [...r.st[movedKey], shipId] };
+  }
+
+  switch (actionType) {
+    case ActionType.Pass:
+    case ActionType.ClaimPoints:
+      break;
+    case ActionType.Shoot:
+      performShoot(r, shipId, targetShipId);
+      break;
+    case ActionType.Retreat:
+      removeShip(r, shipId, true, true);
+      break;
+    case ActionType.Special:
+      applyEffects(r, shipId, specialEffects(r.st, variant, specialType, shipId, row, col, targetShipId), healCapPercent);
+      break;
+    case ActionType.FactionAbility:
+      applyEffects(r, shipId, factionAbilityEffects(r.st, variant, shipId, targetShipId), healCapPercent);
+      break;
+    default:
+      throw new GameActionError(400, "Unknown action type");
+  }
+
+  // A move that ended the game skips the round handling (HA6-02).
+  if (!r.ended) {
+    if (roundComplete(r.st)) handleEndOfRound(r, scoringTiles, now);
+    else switchTurn(r);
+  }
+
+  const lastMove: Web2LastMove = {
+    shipId,
+    oldRow,
+    oldCol,
+    newRow: actionType === ActionType.Retreat ? -1 : row,
+    newCol: actionType === ActionType.Retreat ? -1 : col,
+    actionType: actionType === ActionType.ClaimPoints ? ActionType.Pass : actionType,
+    targetShipId: targetShipId ?? 0,
+    timestamp: now,
+  };
+  r.st = {
+    ...r.st,
+    lastMove,
+    turnState: { ...r.st.turnState, turnStartTime: now },
+    ...(r.ended ? { metadata: { ...r.st.metadata, winner: r.winner! } } : {}),
+  };
+  return { state: r.st, ended: r.ended, winner: r.winner, destroyed: r.destroyed };
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+/**
+ * Reject a move destination that isn't actually reachable, a shot at an
+ * ally or out of weapon range or line of sight, a faction ability on the
+ * wrong side or out of range, a single-target special out of its range,
+ * and any attempt to activate a passive-only special (variant 2's
+ * Additional Thruster: no resolver onchain either). Uses the same
+ * `gameGridRangesWeb2.ts`/`hasLineOfSight` module the client uses for range
+ * highlighting, and the same `specialConfigWeb2.ts` range table.
  *
- * `variant` is the ACTING ship's own traits.variant — a special's slot
+ * `variant` is the ACTING ship's own traits.variant: a special's slot
  * number is per-faction, so which ability (and which range) applies
- * depends on it (docs/eth-global-remote/frontend-handoff-attributes-costs-and-ai-2026-09-21.md §3).
+ * depends on it.
  */
 function validateDestinationAndTarget(params: {
   state: Web2GameDataView;
@@ -211,7 +526,7 @@ function validateDestinationAndTarget(params: {
   specialType: number;
   variant: number;
   blockedGrid: boolean[][];
-  /** Movement-blocking terrain, independent of blockedGrid's LOS-only blocking (see docs/eth-global-remote/frontend-handoff-maps-and-deployment-zones-2026-09-23.md §1). */
+  /** Movement-blocking terrain, independent of blockedGrid's LOS-only blocking. */
   impassableGrid?: boolean[][];
 }) {
   const { state, shipId, row, col, actionType, targetShipId, specialType, variant, blockedGrid, impassableGrid } = params;
@@ -221,9 +536,7 @@ function validateDestinationAndTarget(params: {
   const shipPos = state.shipPositions.find((p) => p.shipId === shipId);
   if (!shipPos) throw new GameActionError(400, "Ship position not found");
   const { row: curRow, col: curCol } = shipPos.position;
-  const attrsByShip = new Map(
-    state.shipIds.map((id, i) => [id, state.shipAttributes[i]]),
-  );
+  const attrsByShip = new Map(state.shipIds.map((id, i) => [id, state.shipAttributes[i]]));
   const enemyOccupiedGrid = buildEnemyOccupiedGrid(
     state.gridDimensions.gridWidth,
     state.gridDimensions.gridHeight,
@@ -236,9 +549,6 @@ function validateDestinationAndTarget(params: {
   const isStayingPut = row === curRow && col === curCol;
   if (!isStayingPut) {
     const shipMap = new Map<number, true>(state.shipIds.map((id) => [id, true]));
-    // FactionAbility (Ram/Repair) moves to a normal legal tile like any
-    // other action. Ram's resolver relocates the rammer onto the victim's
-    // tile afterward, mirroring RamResolver.sol.
     const reachable = computeMovementRange({
       gridWidth: state.gridDimensions.gridWidth,
       gridHeight: state.gridDimensions.gridHeight,
@@ -258,9 +568,10 @@ function validateDestinationAndTarget(params: {
 
   if (actionType === ActionType.Shoot) {
     const targetPos = state.shipPositions.find((p) => p.shipId === targetShipId);
-    const shooterIdx = state.shipIds.findIndex((id) => id === shipId);
-    const shooterAttrs = state.shipAttributes[shooterIdx];
+    const shooterAttrs = attrsByShip.get(shipId);
     if (!targetPos || !shooterAttrs) throw new GameActionError(400, "Invalid shot");
+    // Game._performShoot: never at a ship of your own side.
+    if (targetPos.isCreator === shipPos.isCreator) throw new GameActionError(400, "Can only shoot enemy ships");
     const distance = Math.abs(targetPos.position.row - row) + Math.abs(targetPos.position.col - col);
     const range = shooterAttrs.range || 1;
     if (distance !== 1 && distance > range) {
@@ -272,9 +583,8 @@ function validateDestinationAndTarget(params: {
   }
 
   if (actionType === ActionType.FactionAbility) {
-    // Every ship's innate ability — Ram (variant 1, evict a downed enemy)
-    // or Repair (variant 2, heal a friendly incl. self) — always needs a
-    // real target, unlike Special's Flak/Electric Storm AoE case.
+    // Every ship's innate ability, Ram (variant 1, evict a downed enemy) or
+    // Repair (variant 2, heal a friendly incl. self), always needs a target.
     const targetPos = state.shipPositions.find((p) => p.shipId === targetShipId);
     if (!targetPos) throw new GameActionError(400, "Invalid target");
     const distance = Math.abs(targetPos.position.row - row) + Math.abs(targetPos.position.col - col);
@@ -285,46 +595,125 @@ function validateDestinationAndTarget(params: {
       if (!targetIsOwnSide) throw new GameActionError(400, "Can only repair your own ships");
     } else {
       if (targetIsOwnSide) throw new GameActionError(400, "Can only ram enemy ships");
-      const targetAttrs = state.shipAttributes[state.shipIds.findIndex((id) => id === targetShipId)];
-      if (!targetAttrs || targetAttrs.hullPoints !== 0) {
+      if (attrsByShip.get(targetShipId)?.hullPoints !== 0) {
         throw new GameActionError(400, "Can only ram disabled ships");
       }
     }
   }
 
   if (actionType === ActionType.Special) {
-    if (specialType !== 0 && !isActivatableSpecialWeb2(variant, specialType)) {
-      // Matches the onchain revert: variant 2's Additional Thruster has no
-      // registered resolver, so trying to *use* it (rather than just
-      // benefit from its passive movement) is rejected outright.
+    if (!isActivatableSpecialWeb2(variant, specialType)) {
       throw new GameActionError(400, "This special cannot be activated — it's passive-only");
     }
-    if (specialType !== 0 && !isAoeSpecialWeb2(variant, specialType)) {
+    if (!isAoeSpecialWeb2(variant, specialType)) {
       const targetPos = state.shipPositions.find((p) => p.shipId === targetShipId);
       if (!targetPos) throw new GameActionError(400, "Invalid special target");
+      const targetIsOwnSide = targetPos.isCreator === shipPos.isCreator;
+      // Repair Drones heals your own side; EMP and Drone Swarm hit the other.
+      const healsOwnSide = variant !== 2 && specialType === 2;
+      if (healsOwnSide && !targetIsOwnSide) throw new GameActionError(400, "Can only repair your own ships");
+      if (!healsOwnSide && targetIsOwnSide) throw new GameActionError(400, "Can only target enemy ships");
       const distance = Math.abs(targetPos.position.row - row) + Math.abs(targetPos.position.col - col);
       const range = getSpecialConfigWeb2(variant, specialType)?.range ?? 0;
       if (distance > range) {
         throw new GameActionError(400, "Target out of special range");
       }
-      if (
-        distance > 1 &&
-        specialType !== 1 &&
-        specialType !== 2 &&
-        specialType !== 3 &&
-        !hasLineOfSight(
-          row,
-          col,
-          targetPos.position.row,
-          targetPos.position.col,
-          blockedGrid,
-          enemyOccupiedGrid,
-        )
-      ) {
-        throw new GameActionError(400, "No line of sight to target");
-      }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+/**
+ * Pays for the ships destroyed on a move as ShipsRouter.setTimestampDestroyed
+ * does onchain (applyGameAction marks them destroyed, for good, first). The kill goes to the ship that last damaged the victim from
+ * the other side (its lastDamager), whoever's move it was; no damager means
+ * no credit. Only a kill of a human player's non-free ship by a human
+ * player's ship raises the destroyer's kill count (rank). A free victim pays
+ * nothing, and neither does a kill by an AI ship; otherwise the destroyer's
+ * owner gets the AI faction's reward (by the victim's variant) for an AI
+ * ship, or killRewardUtc for a human player's.
+ */
+async function creditKills(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tx: any,
+  destroyed: number[],
+  lastDamagers: Record<number, number>,
+) {
+  const kills = destroyed.map((victim) => ({ victim, damager: lastDamagers[victim] ?? 0 })).filter((k) => k.damager);
+  if (kills.length === 0) return;
+  const economy = await getEconomyConfig();
+  const ids = [...new Set(kills.flatMap((k) => [k.victim, k.damager]))];
+  const ships: { id: number; ownerId: string; isFree: boolean; traits: unknown }[] = await tx.ship.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, ownerId: true, isFree: true, traits: true },
+  });
+  const byId = new Map(ships.map((s) => [s.id, s]));
+  const rankUps = new Map<number, number>();
+  const rewards = new Map<string, { dec: number; utc: number }>();
+  for (const { victim, damager } of kills) {
+    const v = byId.get(victim);
+    const d = byId.get(damager);
+    if (!v || !d) continue;
+    const victimAI = v.ownerId === AI_USER_ID;
+    const damagerAI = d.ownerId === AI_USER_ID;
+    if (!victimAI && !damagerAI && !v.isFree) rankUps.set(d.id, (rankUps.get(d.id) ?? 0) + 1);
+    if (v.isFree || damagerAI) continue;
+    const owed = rewards.get(d.ownerId) ?? { dec: 0, utc: 0 };
+    if (victimAI) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const reward = economy.killRewardByVariant[(v.traits as any)?.variant ?? 0];
+      if (!reward) continue; // no reward token for that faction (RewardSkipped)
+      if (reward.token === "DEC") owed.dec += reward.amount;
+      else owed.utc += reward.amount;
+    } else {
+      owed.utc += economy.killRewardUtc;
+    }
+    rewards.set(d.ownerId, owed);
+  }
+  for (const [id, n] of rankUps) {
+    await tx.ship.update({ where: { id }, data: { shipsDestroyed: { increment: n } } });
+  }
+  for (const [userId, { dec, utc }] of rewards) {
+    if (dec === 0 && utc === 0) continue;
+    await tx.user.update({
+      where: { id: userId },
+      data: {
+        ...(dec > 0 ? { decBalance: { increment: dec } } : {}),
+        ...(utc > 0 ? { creditBalance: { increment: utc } } : {}),
+      },
+    });
+  }
+}
+
+/** Game end bookkeeping shared by moves and forced ends: stats, freed fleets. Inside the caller's transaction. */
+async function recordGameEnd(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tx: any,
+  game: { player1Id: string; player2Id: string; lobbyId: number; lobby: Parameters<typeof recordGameResult>[1] },
+  winnerId: string,
+) {
+  const loserId = winnerId === game.player1Id ? game.player2Id : game.player1Id;
+  await recordGameResult(
+    tx,
+    game.lobby,
+    winnerId === WEB2_TIE_SENTINEL ? { draw: [game.player1Id, game.player2Id] } : { winnerId, loserId },
+  );
+  const gameFleets: { shipIds: number[] }[] = await tx.fleet.findMany({ where: { lobbyId: game.lobbyId } });
+  const allFleetShipIds = gameFleets.flatMap((f) => f.shipIds);
+  if (allFleetShipIds.length > 0) {
+    await tx.ship.updateMany({ where: { id: { in: allFleetShipIds } }, data: { inFleet: false } });
+  }
+}
+
+/** Tournament, campaign and roguelike follow-ups for a decided game. A draw leaves them for manual resolution. */
+async function resolveGameOutcome(lobbyId: number, winnerId: string) {
+  if (winnerId === WEB2_TIE_SENTINEL) return;
+  await resolveTournamentMatchIfApplicable(lobbyId, winnerId);
+  await resolveCampaignNodeIfApplicable(lobbyId, winnerId);
+  await resolveRoguelikeRunIfApplicable(lobbyId, winnerId);
 }
 
 export async function applyGameAction(
@@ -333,24 +722,19 @@ export async function applyGameAction(
   input: GameActionInput,
 ): Promise<Web2GameDataView> {
   const { shipId, row, col, actionType, targetShipId } = input;
-  const specialType = input.specialType ?? 0;
 
-  const [game, economy, winEffectsSettings, actingShip] = await Promise.all([
+  const [game, winEffectsSettings, actingShip] = await Promise.all([
     prisma.game.findFirst({
       where: { id: gameId, OR: [{ player1Id: userId }, { player2Id: userId }] },
       include: { lobby: true },
     }),
-    getEconomyConfig(),
     getWinEffectsSettings(),
-    // Only needed for the ActionType.Special branch (a special's slot
-    // number is per-faction — see validateDestinationAndTarget's doc), but
-    // fetched unconditionally alongside the other lookups above rather than
-    // gated on actionType, to keep this a single Promise.all with no
-    // action-shaped branching before the game record is even loaded.
-    prisma.ship.findUnique({ where: { id: shipId }, select: { traits: true } }),
+    prisma.ship.findUnique({ where: { id: shipId }, select: { traits: true, equipment: true } }),
   ]);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const variant = (actingShip?.traits as any)?.variant ?? 1;
+  // Game dispatches a Special by the ship's equipped slot, not one the caller names.
+  const specialType = (actingShip?.equipment as { special?: number } | null)?.special ?? 0;
 
   if (!game) throw new GameActionError(404, "Not found");
   if (game.phase !== GamePhase.ACTIVE) throw new GameActionError(409, "Game not active");
@@ -366,40 +750,42 @@ export async function applyGameAction(
   const myMovedShipIds = isCreator ? state.creatorMovedShipIds : state.joinerMovedShipIds;
   const isRetreating = actionType === ActionType.Retreat;
 
-  // Retreat bypasses the active-list check — disabled ships that have been removed from active
-  // mid-combat (reactor timer ≥ 3) can still be retreated if they have a board position.
-  if (!isRetreating && !myActiveShipIds.some((id) => id === shipId)) {
+  // Game.moveShip: the ship must be on the board and yours (a disabled ship
+  // is still on the board and in the active list until it's destroyed).
+  const shipPos = state.shipPositions.find((p) => p.shipId === shipId);
+  if (!shipPos || !myActiveShipIds.includes(shipId) || shipPos.isCreator !== isCreator) {
     throw new GameActionError(400, "Ship not active or not yours");
   }
-
-  if (!isRetreating && myMovedShipIds.some((id) => id === shipId)) {
+  // A disabled (0 HP) ship can only retreat (ShipDestroyed).
+  if (!isRetreating && (attrsOf(state, shipId)?.hullPoints ?? 0) === 0) {
+    throw new GameActionError(400, "A disabled ship can only retreat");
+  }
+  // Retreat is allowed even after the ship has moved this round.
+  if (!isRetreating && myMovedShipIds.includes(shipId)) {
     throw new GameActionError(409, "Ship already moved this round");
   }
 
-  const shipPos = state.shipPositions.find((p) => p.shipId === shipId);
-  if (!shipPos) throw new GameActionError(400, "Ship position not found");
-
-  // For retreat, verify ownership via position metadata since the ship may no longer be active
-  if (isRetreating && shipPos.isCreator !== isCreator) {
-    throw new GameActionError(400, "Ship not active or not yours");
-  }
-
-  // Build map grids for scoring at round end + server-side range/LOS
-  // validation. Cached by mapId — see getMapTiles.ts — since map tiles are
-  // static after creation but this runs on every single action submission.
+  // Map grids for scoring at round end and range/LOS validation. Cached by
+  // mapId (getMapTiles.ts): tiles are static after creation.
   const mapData = game.lobby.mapId ? await getMapTiles(game.lobby.mapId) : null;
   // Less the one-time tiles this game has already paid out.
-  const rawScoringTiles = unclaimedScoringPositions(
+  const scoringTiles = unclaimedScoringPositions(
     mapData ? (mapData.scoringTiles as unknown as ScoringPosition[]) : [],
     state.claimedScoringTiles,
   );
-  const { scoringGrid, blockedGrid, impassableGrid } = buildMapGridsFromContractMap(
+  const { blockedGrid, impassableGrid } = buildMapGridsFromContractMap(
     mapData ? (mapData.blockedTiles as unknown as Array<{ row: number; col: number }>) : [],
-    rawScoringTiles,
+    scoringTiles,
     state.gridDimensions.gridWidth,
     state.gridDimensions.gridHeight,
     mapData ? (mapData.impassableTiles as unknown as Array<{ row: number; col: number }>) : [],
   );
+
+  if (actionType === ActionType.Shoot && !targetShipId) throw new GameActionError(400, "Target required for shoot");
+  if (actionType === ActionType.FactionAbility && !targetShipId) throw new GameActionError(400, "Target required");
+  if (actionType === ActionType.Special && !targetShipId && !isAoeSpecialWeb2(variant, specialType)) {
+    throw new GameActionError(400, "Target required for special");
+  }
 
   validateDestinationAndTarget({
     state,
@@ -414,404 +800,28 @@ export async function applyGameAction(
     impassableGrid,
   });
 
-  const now = Date.now();
-  let newState: Web2GameDataView = {
-    ...state,
-    mapId: state.mapId || game.lobby.mapId || 0,
-    shipPositions: [...state.shipPositions],
-    shipAttributes: [...state.shipAttributes],
-    creatorActiveShipIds: [...state.creatorActiveShipIds],
-    joinerActiveShipIds: [...state.joinerActiveShipIds],
-    creatorMovedShipIds: [...state.creatorMovedShipIds],
-    joinerMovedShipIds: [...state.joinerMovedShipIds],
-  };
-
-  const moveShipTo = (sid: number, newRow: number, newCol: number) => {
-    const posIdx = newState.shipPositions.findIndex((p) => p.shipId === sid);
-    if (posIdx === -1) return;
-    const newPositions = [...newState.shipPositions];
-    newPositions[posIdx] = { ...newPositions[posIdx]!, position: { row: newRow, col: newCol } };
-    newState = { ...newState, shipPositions: newPositions };
-  };
-
+  const result = resolveGameAction(
+    { ...state, mapId: state.mapId || game.lobby.mapId || 0 },
+    { ...input, specialType },
+    {
+      variant,
+      // Game.healCapPercentAtStart: the cap in force when this game started.
+      healCapPercent: state.healCapPercentAtStart ?? winEffectsSettings.healCapPercent,
+      scoringTiles,
+      now: Date.now(),
+    },
+  );
+  const finalState = result.state;
+  const finalPhase = result.ended ? GamePhase.COMPLETED : game.phase;
+  const finalWinnerId = result.ended ? result.winner : game.winnerId;
+  const submittedRound = state.turnState.currentRound;
   const oldRow = shipPos.position.row;
   const oldCol = shipPos.position.col;
 
-  // Snapshot opponent's active ships before any state mutation so we can count kills
-  const opponentActivesBefore = new Set<number>(
-    isCreator ? state.joinerActiveShipIds : state.creatorActiveShipIds,
-  );
-
-  let lastMove: Web2LastMove;
-
-  switch (actionType) {
-    case ActionType.Pass:
-    case ActionType.ClaimPoints: {
-      moveShipTo(shipId, row, col);
-      lastMove = { shipId, oldRow, oldCol, newRow: row, newCol: col, actionType: ActionType.Pass, targetShipId: 0, timestamp: now };
-      break;
-    }
-
-    case ActionType.Shoot: {
-      if (!targetShipId) throw new GameActionError(400, "Target required for shoot");
-      moveShipTo(shipId, row, col);
-      newState = applyShootDamage(newState, shipId, targetShipId);
-      lastMove = { shipId, oldRow, oldCol, newRow: row, newCol: col, actionType: ActionType.Shoot, targetShipId, timestamp: now };
-      break;
-    }
-
-    case ActionType.Special: {
-      if (!targetShipId && !isAoeSpecialWeb2(variant, specialType)) {
-        throw new GameActionError(400, "Target required for special");
-      }
-      moveShipTo(shipId, row, col);
-
-      if (variant !== 2 && specialType === 1) {
-        // EMP: target must be an enemy ship
-        const opponentActiveIds = isCreator ? state.joinerActiveShipIds : state.creatorActiveShipIds;
-        if (!opponentActiveIds.some((id) => id === targetShipId)) {
-          throw new GameActionError(400, "Can only use EMP on enemy ships");
-        }
-        const strength = getSpecialConfigWeb2(1, 1)!.strength;
-        newState = applyReactorTimerDelta(newState, targetShipId, strength);
-      } else if (variant !== 2 && specialType === 2) {
-        // Repair Drones: target must be your own ship
-        if (!myActiveShipIds.some((id) => id === targetShipId)) {
-          throw new GameActionError(400, "Can only repair your own ships");
-        }
-        const targetIdx = newState.shipIds.findIndex((id) => id === targetShipId);
-        if (targetIdx !== -1) {
-          const newAttrs = [...newState.shipAttributes];
-          const targetAttrs = { ...newAttrs[targetIdx]! };
-          const healAmount = getSpecialConfigWeb2(1, 2)!.strength;
-          targetAttrs.hullPoints = applyHealCap(
-            targetAttrs.hullPoints,
-            targetAttrs.hullPoints + healAmount,
-            targetAttrs.maxHullPoints,
-            winEffectsSettings.healCapPercent,
-          );
-          targetAttrs.reactorCriticalTimer = 0;
-          newAttrs[targetIdx] = targetAttrs;
-          newState = { ...newState, shipAttributes: newAttrs };
-        }
-      } else if (variant !== 2 && specialType === 3) {
-        // Flak Array: every active ship within range except the firing
-        // ship (no LOS check, friendly fire included) takes the special's
-        // strength, reduced by its damage reduction, as hull damage only —
-        // FlakArrayResolver.sol's hullDelta path (applySpecialHullDamage),
-        // not a gun hit.
-        const flakConfig = getSpecialConfigWeb2(1, 3)!;
-        const flakRange = flakConfig.range;
-        const allActiveIds = [
-          ...newState.creatorActiveShipIds,
-          ...newState.joinerActiveShipIds,
-        ];
-        for (const targetId of allActiveIds) {
-          if (targetId === shipId) continue;
-          const targetPos = newState.shipPositions.find(
-            (p) => p.shipId === targetId,
-          );
-          if (!targetPos) continue;
-          const dist =
-            Math.abs(targetPos.position.row - row) +
-            Math.abs(targetPos.position.col - col);
-          if (dist <= flakRange) {
-            const targetIdx = newState.shipIds.findIndex((id) => id === targetId);
-            const reduction = targetIdx !== -1 ? (newState.shipAttributes[targetIdx]?.damageReduction ?? 0) : 0;
-            const damage = flakConfig.strength - Math.floor((flakConfig.strength * reduction) / 100);
-            newState = applySpecialHullDamage(newState, targetId, damage);
-          }
-        }
-      } else if (variant === 2 && specialType === 1) {
-        // Electric Storm: self-centered AoE reactor-timer damage against
-        // EVERY active ship within range — both sides, AND the caster
-        // itself (unlike Flak/Drone Swarm, which exclude the caster).
-        const strength = getSpecialConfigWeb2(2, 1)!.strength;
-        const range = getSpecialConfigWeb2(2, 1)!.range;
-        const allActiveIds = [
-          ...newState.creatorActiveShipIds,
-          ...newState.joinerActiveShipIds,
-        ];
-        for (const targetId of allActiveIds) {
-          const targetPos = newState.shipPositions.find((p) => p.shipId === targetId);
-          if (!targetPos) continue;
-          const dist =
-            Math.abs(targetPos.position.row - row) +
-            Math.abs(targetPos.position.col - col);
-          if (dist <= range) {
-            newState = applyReactorTimerDelta(newState, targetId, strength);
-          }
-        }
-      } else if (variant === 2 && specialType === 2) {
-        // Drone Swarm: single-target hull damage against an enemy within
-        // range, reduced by the target's damage reduction (same formula as
-        // Flak Array's per-ship damage, no minimum-1 floor).
-        const opponentActiveIds = isCreator ? state.joinerActiveShipIds : state.creatorActiveShipIds;
-        if (!opponentActiveIds.some((id) => id === targetShipId)) {
-          throw new GameActionError(400, "Can only use Drone Swarm on enemy ships");
-        }
-        const strength = getSpecialConfigWeb2(2, 2)!.strength;
-        const targetIdx = newState.shipIds.findIndex((id) => id === targetShipId);
-        const targetAttrs = targetIdx !== -1 ? newState.shipAttributes[targetIdx] : undefined;
-        if (targetAttrs) {
-          const damage = Math.max(
-            0,
-            strength - Math.floor((strength * targetAttrs.damageReduction) / 100),
-          );
-          newState = applySpecialHullDamage(newState, targetShipId, damage);
-        }
-      }
-      // variant === 2 && specialType === 3 (Additional Thruster) can't reach
-      // here — validateDestinationAndTarget rejects it as passive-only.
-
-      lastMove = { shipId, oldRow, oldCol, newRow: row, newCol: col, actionType: ActionType.Special, targetShipId: targetShipId ?? 0, timestamp: now };
-      break;
-    }
-
-    case ActionType.Retreat: {
-      newState = {
-        ...newState,
-        shipPositions: newState.shipPositions.filter((p) => p.shipId !== shipId),
-        creatorActiveShipIds: newState.creatorActiveShipIds.filter((id) => id !== shipId),
-        joinerActiveShipIds: newState.joinerActiveShipIds.filter((id) => id !== shipId),
-      };
-      lastMove = { shipId, oldRow, oldCol, newRow: -1, newCol: -1, actionType: ActionType.Retreat, targetShipId: 0, timestamp: now };
-      break;
-    }
-
-    case ActionType.FactionAbility: {
-      // Every ship's innate ability — Ram (variant 1) or Repair (variant
-      // 2) — dispatched uniformly, mirroring Game.sol's
-      // _performFactionAbility exactly: the ship moves to its own
-      // (already-validated legal) destination first, same as any other
-      // action; the ability's effect is layered on afterward.
-      if (!targetShipId) throw new GameActionError(400, "Target required");
-      moveShipTo(shipId, row, col);
-
-      if (variant === 2) {
-        // Repair: heal the target (including self) — mirrors
-        // RepairResolver.sol (strength 50, capped like the equipped Repair
-        // Drones special).
-        const { strength } = getFactionAbilityConfigWeb2(2);
-        const targetIdx = newState.shipIds.findIndex((id) => id === targetShipId);
-        if (targetIdx !== -1) {
-          const newAttrs = [...newState.shipAttributes];
-          const targetAttrs = { ...newAttrs[targetIdx]! };
-          targetAttrs.hullPoints = applyHealCap(
-            targetAttrs.hullPoints,
-            targetAttrs.hullPoints + (strength ?? 0),
-            targetAttrs.maxHullPoints,
-            winEffectsSettings.healCapPercent,
-          );
-          newAttrs[targetIdx] = targetAttrs;
-          newState = { ...newState, shipAttributes: newAttrs };
-        }
-      } else {
-        // Ram: evict the downed enemy (unconditional retreat, not destroy —
-        // mirrors RamResolver.sol), then relocate the rammer onto its
-        // now-vacated tile and tick the rammer's own reactor timer by 1.
-        const targetPos = newState.shipPositions.find((p) => p.shipId === targetShipId);
-        newState = {
-          ...newState,
-          shipPositions: newState.shipPositions.filter((p) => p.shipId !== targetShipId),
-          creatorActiveShipIds: newState.creatorActiveShipIds.filter((id) => id !== targetShipId),
-          joinerActiveShipIds: newState.joinerActiveShipIds.filter((id) => id !== targetShipId),
-        };
-        newState = applyReactorTimerDelta(newState, shipId, 1);
-        // If that 3rd ram just destroyed the rammer, it never occupies the
-        // vacated tile — matches RamResolver's own comment on this exact case.
-        const rammerStillActive = newState.shipPositions.some((p) => p.shipId === shipId);
-        if (targetPos && rammerStillActive) {
-          newState = {
-            ...newState,
-            shipPositions: newState.shipPositions.map((p) =>
-              p.shipId === shipId ? { ...p, position: targetPos.position } : p,
-            ),
-          };
-        }
-      }
-
-      lastMove = { shipId, oldRow, oldCol, newRow: row, newCol: col, actionType: ActionType.FactionAbility, targetShipId, timestamp: now };
-      break;
-    }
-
-    default:
-      throw new GameActionError(400, "Unknown action type");
-  }
-
-  newState = { ...newState, lastMove };
-
-  // Mark ship as moved
-  if (isCreator) {
-    if (!newState.creatorMovedShipIds.some((id) => id === shipId)) {
-      newState = { ...newState, creatorMovedShipIds: [...newState.creatorMovedShipIds, shipId] };
-    }
-  } else {
-    if (!newState.joinerMovedShipIds.some((id) => id === shipId)) {
-      newState = { ...newState, joinerMovedShipIds: [...newState.joinerMovedShipIds, shipId] };
-    }
-  }
-
-  // Check early win condition (all enemy ships destroyed)
-  const earlyWin = checkWinConditions(newState);
-  let gamePhase: GamePhase = game.phase;
-  let winnerId: string | null = game.winnerId;
-
-  if (earlyWin.winner) {
-    gamePhase = GamePhase.COMPLETED;
-    winnerId = earlyWin.winner;
-    newState = {
-      ...newState,
-      metadata: { ...newState.metadata, winner: earlyWin.winner },
-    };
-  } else {
-    // Turn advancement
-    // Disabled (0-HP) ships don't need to submit moves; exclude them from the round-end check
-    // so they stay on the field until the round-end reactor tick destroys them.
-    const getShipHp = (sid: number): number => {
-      const idx = newState.shipIds.findIndex((id) => id === sid);
-      return idx === -1 ? 1 : (newState.shipAttributes[idx]?.hullPoints ?? 1);
-    };
-    const allCreatorMoved = newState.creatorActiveShipIds
-      .filter((id) => getShipHp(id) > 0)
-      .every((id) => newState.creatorMovedShipIds.some((mid) => mid === id));
-    const allJoinerMoved = newState.joinerActiveShipIds
-      .filter((id) => getShipHp(id) > 0)
-      .every((id) => newState.joinerMovedShipIds.some((mid) => mid === id));
-
-    if (allCreatorMoved && allJoinerMoved) {
-      // Round end: award scoring points first, as Game.sol's _handleEndOfRound
-      // does. Each scoring tile with a ship on it scores its points for that
-      // ship's side, unless the ship is disabled (0 hull). A one-time tile is
-      // then claimed: it scores nothing for the rest of the game.
-      let creatorRoundPoints = 0;
-      let joinerRoundPoints = 0;
-      const claimed = [...(newState.claimedScoringTiles ?? [])];
-      for (const tile of rawScoringTiles) {
-        if (tile.points <= 0) continue;
-        const pos = newState.shipPositions.find(
-          (p) => p.position.row === tile.row && p.position.col === tile.col && (p.status ?? 0) === 0,
-        );
-        if (!pos || getShipHp(pos.shipId) <= 0) continue;
-        if (newState.creatorActiveShipIds.some((id) => id === pos.shipId)) creatorRoundPoints += tile.points;
-        else if (newState.joinerActiveShipIds.some((id) => id === pos.shipId)) joinerRoundPoints += tile.points;
-        else continue;
-        if (tile.onlyOnce) claimed.push({ row: tile.row, col: tile.col });
-      }
-      newState = {
-        ...newState,
-        creatorScore: newState.creatorScore + creatorRoundPoints,
-        joinerScore: newState.joinerScore + joinerRoundPoints,
-        ...(claimed.length > (newState.claimedScoringTiles?.length ?? 0) ? { claimedScoringTiles: claimed } : {}),
-      };
-
-      // Round-end reactor tick: every active 0-HP ship gains +1 reactor damage.
-      // Ships reaching timer >= 3 are destroyed (removed from board and active lists).
-      {
-        const reactorAttrs = [...newState.shipAttributes];
-        let reactorCreatorActive = [...newState.creatorActiveShipIds];
-        let reactorJoinerActive = [...newState.joinerActiveShipIds];
-        const destroyedIds = new Set<number>();
-        const activeSet = new Set([...reactorCreatorActive, ...reactorJoinerActive]);
-        newState.shipIds.forEach((sid, idx) => {
-          if (!activeSet.has(sid)) return;
-          const attrs = { ...reactorAttrs[idx]! };
-          if (attrs.hullPoints === 0) {
-            attrs.reactorCriticalTimer = (attrs.reactorCriticalTimer || 0) + 1;
-            reactorAttrs[idx] = attrs;
-            if (attrs.reactorCriticalTimer >= 3) {
-              destroyedIds.add(sid);
-              reactorCreatorActive = reactorCreatorActive.filter((id) => id !== sid);
-              reactorJoinerActive = reactorJoinerActive.filter((id) => id !== sid);
-            }
-          }
-        });
-        newState = {
-          ...newState,
-          shipAttributes: reactorAttrs,
-          shipPositions: destroyedIds.size > 0
-            ? newState.shipPositions.filter((p) => !destroyedIds.has(p.shipId))
-            : newState.shipPositions,
-          creatorActiveShipIds: reactorCreatorActive,
-          joinerActiveShipIds: reactorJoinerActive,
-        };
-      }
-
-      const roundEndWin = checkWinConditions(newState);
-      if (roundEndWin.winner) {
-        gamePhase = GamePhase.COMPLETED;
-        winnerId = roundEndWin.winner;
-        newState = {
-          ...newState,
-          metadata: { ...newState.metadata, winner: roundEndWin.winner },
-        };
-      } else {
-        // Start next round — alternate who goes first each round
-        const nextCreatorGoesFirst = !newState.metadata.creatorGoesFirst;
-        const firstPlayerNextRound = nextCreatorGoesFirst
-          ? newState.metadata.creator
-          : newState.metadata.joiner;
-        newState = {
-          ...newState,
-          metadata: { ...newState.metadata, creatorGoesFirst: nextCreatorGoesFirst },
-          creatorMovedShipIds: [],
-          joinerMovedShipIds: [],
-          turnState: {
-            ...newState.turnState,
-            currentRound: newState.turnState.currentRound + 1,
-            currentTurn: firstPlayerNextRound,
-            turnStartTime: Date.now(),
-          },
-        };
-      }
-    } else {
-      // One ship per turn: pass to the opponent, but skip them if they have no healthy unmoved ships
-      const nextTurnDefault = isCreator ? newState.metadata.joiner : newState.metadata.creator;
-      const nextIsCreator = nextTurnDefault === newState.metadata.creator;
-      const nextHasUnmovedHealthy = nextIsCreator
-        ? newState.creatorActiveShipIds.some(
-            (id) => getShipHp(id) > 0 && !newState.creatorMovedShipIds.some((mid) => mid === id),
-          )
-        : newState.joinerActiveShipIds.some(
-            (id) => getShipHp(id) > 0 && !newState.joinerMovedShipIds.some((mid) => mid === id),
-          );
-      // If the opponent has nothing to move, keep turn with current player
-      const nextTurn = nextHasUnmovedHealthy
-        ? nextTurnDefault
-        : isCreator ? newState.metadata.creator : newState.metadata.joiner;
-      newState = {
-        ...newState,
-        turnState: { ...newState.turnState, currentTurn: nextTurn, turnStartTime: Date.now() },
-      };
-    }
-  }
-
-  // Count enemy ships killed this action (direct + any round-end reactor ticks).
-  // Rammed ships are force-retreated, not killed — exclude them from kill credit.
-  const opponentActivesAfter = new Set<number>(
-    isCreator ? newState.joinerActiveShipIds : newState.creatorActiveShipIds,
-  );
-  const destroyedShipIds = [...opponentActivesBefore].filter((id) => {
-    if (opponentActivesAfter.has(id)) return false;
-    if (actionType === ActionType.FactionAbility && variant !== 2 && id === targetShipId) return false;
-    return true;
-  });
-  const killCount = destroyedShipIds.length;
-
-  const submittedRound = state.turnState.currentRound;
-  const finalState = newState;
-  const finalPhase = gamePhase;
-  const finalWinnerId = winnerId;
-
   await prisma.$transaction(async (tx) => {
-    // Optimistic concurrency check: the entire new state was computed in JS
-    // from the `game` row read at the top of this function. If another
-    // request (e.g. the same player double-submitting, or a network retry)
-    // committed a change to this game between that read and now, `updatedAt`
-    // will have moved and this conditional update matches zero rows —
-    // meaning our computed state is stale and must not be applied. Using
-    // `updateMany` (not `update`) so the row-count check is possible; the
-    // row is uniquely identified by `id` regardless.
+    // Optimistic concurrency check: the new state was computed from the row
+    // read above. If another request committed a change since, `updatedAt`
+    // has moved and this matches zero rows, so the stale state isn't applied.
     const committed = await tx.game.updateMany({
       where: { id: gameId, updatedAt: game.updatedAt },
       data: {
@@ -836,83 +846,46 @@ export async function applyGameAction(
       },
     });
 
-    // Award kill reward and increment shipsDestroyed on attacking ship.
-    // PvP (destroying a human opponent) always pays flat killRewardUtc,
-    // regardless of variant. Destroying an AI-owned ship pays whatever
-    // killRewardByVariant maps the *destroyed* ship's variant to — mirrors
-    // FactionRewardTokenRegistry.rewardToken(variant) onchain; a variant
-    // with no entry pays nothing (see docs/update/Frontend_Updates_2026-09-17.md §2).
-    if (killCount > 0) {
-      const attacker = await tx.user.findUnique({
-        where: { id: userId },
-        select: { purchasedShipCount: true },
-      });
-      if ((attacker?.purchasedShipCount ?? 0) >= economy.purchaseThresholdForRewards) {
-        const opponentIsAI = game.player1Id === AI_USER_ID || game.player2Id === AI_USER_ID;
-        if (opponentIsAI) {
-          const destroyedShips = await tx.ship.findMany({
-            where: { id: { in: destroyedShipIds } },
-            select: { id: true, traits: true },
-          });
-          let decReward = 0;
-          let utcReward = 0;
-          for (const ship of destroyedShips) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const variant = (ship.traits as any)?.variant ?? 0;
-            const reward = economy.killRewardByVariant[variant];
-            if (!reward) continue; // unregistered variant — no reward (mirrors RewardSkipped)
-            if (reward.token === "DEC") decReward += reward.amount;
-            else utcReward += reward.amount;
-          }
-          if (decReward > 0 || utcReward > 0) {
-            await tx.user.update({
-              where: { id: userId },
-              data: {
-                ...(decReward > 0 ? { decBalance: { increment: decReward } } : {}),
-                ...(utcReward > 0 ? { creditBalance: { increment: utcReward } } : {}),
-              },
-            });
-          }
-        } else {
-          await tx.user.update({
-            where: { id: userId },
-            data: { creditBalance: { increment: killCount * economy.killRewardUtc } },
-          });
-        }
-      }
-      await tx.ship.update({
-        where: { id: shipId, ownerId: userId },
-        data: { shipsDestroyed: { increment: killCount } },
+    // Ships.markDestroyed: a ship destroyed in battle is destroyed for good.
+    if (result.destroyed.length > 0) {
+      await tx.ship.updateMany({
+        where: { id: { in: result.destroyed }, destroyed: false },
+        data: { destroyed: true, destroyedAt: new Date() },
       });
     }
+    await creditKills(tx, result.destroyed, finalState.lastDamagers ?? {});
 
-    if (finalPhase === GamePhase.COMPLETED && finalWinnerId && finalWinnerId !== game.winnerId) {
-      const loserId = finalWinnerId === game.player1Id ? game.player2Id : game.player1Id;
-      await recordGameResult(
-        tx,
-        game.lobby,
-        finalWinnerId === WEB2_TIE_SENTINEL
-          ? { draw: [game.player1Id, game.player2Id] }
-          : { winnerId: finalWinnerId, loserId },
-      );
-      // Free all ships used in this game so players can use them again
-      const gameFleets = await tx.fleet.findMany({ where: { lobbyId: game.lobbyId } });
-      const allFleetShipIds = gameFleets.flatMap((f) => f.shipIds);
-      if (allFleetShipIds.length > 0) {
-        await tx.ship.updateMany({ where: { id: { in: allFleetShipIds } }, data: { inFleet: false } });
-      }
+    if (result.ended && finalWinnerId && finalWinnerId !== game.winnerId) {
+      await recordGameEnd(tx, game, finalWinnerId);
     }
   });
 
-  // A tie leaves no clear winner to advance a tournament bracket with — leave
-  // the match unresolved for the tournament creator to resolve manually
-  // (mirrors web3's admin "resolve as draw" action), matching the
-  // stats-skip above.
-  if (finalPhase === GamePhase.COMPLETED && finalWinnerId && finalWinnerId !== game.winnerId && finalWinnerId !== WEB2_TIE_SENTINEL) {
-    await resolveTournamentMatchIfApplicable(game.lobbyId, finalWinnerId);
-    await resolveCampaignNodeIfApplicable(game.lobbyId, finalWinnerId);
-    await resolveRoguelikeRunIfApplicable(game.lobbyId, finalWinnerId);
+  if (result.ended && finalWinnerId && finalWinnerId !== game.winnerId) {
+    await resolveGameOutcome(game.lobbyId, finalWinnerId);
   }
 
+  return finalState;
+}
+
+/**
+ * Ends an active game with `winnerId` (Game.forceEndSession). Used when the
+ * AI has no live ship left on its turn: it surrenders, as
+ * SinglePlayerMatch._takeOneAITurn does onchain.
+ */
+export async function forceEndGameWeb2(gameId: number, winnerId: string): Promise<Web2GameDataView> {
+  const game = await prisma.game.findUnique({ where: { id: gameId }, include: { lobby: true } });
+  if (!game) throw new GameActionError(404, "Not found");
+  if (game.phase !== GamePhase.ACTIVE) throw new GameActionError(409, "Game not active");
+  const state = game.state as unknown as Web2GameDataView;
+  const finalState: Web2GameDataView = { ...state, metadata: { ...state.metadata, winner: winnerId } };
+  await prisma.$transaction(async (tx) => {
+    const committed = await tx.game.updateMany({
+      where: { id: gameId, updatedAt: game.updatedAt },
+      data: { state: finalState as unknown as object, phase: GamePhase.COMPLETED, winnerId },
+    });
+    if (committed.count === 0) throw new GameActionError(409, "Game state changed — please retry");
+    await recordGameEnd(tx, game, winnerId);
+  });
+  await resolveGameOutcome(game.lobbyId, winnerId);
   return finalState;
 }

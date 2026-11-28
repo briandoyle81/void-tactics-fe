@@ -2,8 +2,8 @@ import { prisma } from "./prisma";
 import { AI_USER_ID } from "./aiUser";
 import { getMapTiles } from "./getMapTiles";
 import { buildMapGridsFromContractMap } from "../utils/mapGridUtils";
-import { applyGameAction, GameActionError, GameActionInput } from "./gameEngineWeb2";
-import { decideAIMove } from "./aiBehaviorWeb2";
+import { applyGameAction, forceEndGameWeb2, GameActionError, GameActionInput } from "./gameEngineWeb2";
+import { decideAIMove, pickNextAIShip } from "./aiBehaviorWeb2";
 import { ActionType, Archetype, ScoringPosition } from "../types/types";
 import { unclaimedScoringPositions } from "../utils/claimedScoringTiles";
 import type { Web2GameDataView } from "../types/web2Game";
@@ -25,16 +25,6 @@ export interface AiTurnResult {
   targetShipId: number;
 }
 
-// Same shape as SinglePlayerMatch._findUnmovedShip — first unmoved ship in
-// active-id order, no HP filtering (a disabled ship can still act; the
-// decision engine just tends to have it Pass).
-function findUnmovedAiShip(state: Web2GameDataView): number | null {
-  for (const shipId of state.joinerActiveShipIds) {
-    if (!state.joinerMovedShipIds.includes(shipId)) return shipId;
-  }
-  return null;
-}
-
 /**
  * Takes one AI ship's turn — the web2 counterpart to
  * SinglePlayerMatch.takeAITurn. Moves exactly one AI ship per call; the
@@ -51,13 +41,30 @@ export async function takeAiTurn(gameId: number): Promise<AiTurnResult> {
     throw new AiTurnError(409, "Not the AI's turn");
   }
 
-  const shipId = findUnmovedAiShip(state);
+  // SinglePlayerMatch._takeOneAITurn: with no live ship left (every one
+  // disabled), the AI has no move to make and surrenders.
+  const attrsById = new Map(state.shipIds.map((id, i) => [id, state.shipAttributes[i]]));
+  if (!state.joinerActiveShipIds.some((id) => (attrsById.get(id)?.hullPoints ?? 0) > 0)) {
+    try {
+      const finalState = await forceEndGameWeb2(gameId, state.metadata.creator);
+      return { state: finalState, shipId: 0, actionType: ActionType.Pass, targetShipId: 0 };
+    } catch (err) {
+      if (err instanceof GameActionError) throw new AiTurnError(err.status, err.message);
+      throw err;
+    }
+  }
+
+  // AIBehavior.turnState: which unmoved live ship goes next (Supports last).
+  const fleetShips = await prisma.aIFleetShip.findMany({
+    where: { shipId: { in: state.joinerActiveShipIds } },
+    select: { shipId: true, archetype: true },
+  });
+  const archetypeById = new Map(fleetShips.map((f) => [f.shipId, f.archetype as Archetype]));
+  const shipId = pickNextAIShip(state, (id) => archetypeById.get(id) === Archetype.Support);
   if (shipId === null) {
     throw new AiTurnError(409, "No unmoved AI ship — turn should have already passed");
   }
-
-  const fleetShip = await prisma.aIFleetShip.findUnique({ where: { shipId } });
-  const archetype: Archetype = fleetShip?.archetype ?? Archetype.Grunt;
+  const archetype: Archetype = archetypeById.get(shipId) ?? Archetype.Grunt;
 
   const dbShip = await prisma.ship.findUnique({ where: { id: shipId }, select: { equipment: true, traits: true } });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -71,16 +78,18 @@ export async function takeAiTurn(gameId: number): Promise<AiTurnResult> {
     mapData ? (mapData.scoringTiles as unknown as ScoringPosition[]) : [],
     state.claimedScoringTiles,
   );
-  const { blockedGrid } = buildMapGridsFromContractMap(
+  const { blockedGrid, impassableGrid } = buildMapGridsFromContractMap(
     mapData ? (mapData.blockedTiles as unknown as Array<{ row: number; col: number }>) : [],
     scoringPositions,
     state.gridDimensions.gridWidth,
     state.gridDimensions.gridHeight,
+    mapData ? (mapData.impassableTiles as unknown as Array<{ row: number; col: number }>) : [],
   );
 
   const decision = decideAIMove({
     g: state,
     blockedGrid,
+    impassableGrid,
     scoringPositions,
     shipId,
     archetype,

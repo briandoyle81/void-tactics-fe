@@ -19,12 +19,14 @@ import type { Web2GameDataView } from "../types/web2Game";
 // carries forward at 1. The campaign's autoHealPercent always applies, then
 // the node's Heal Above Floor win effect (if assigned) raises the floor to
 // its own percent. One difference: the contract pins autoHealPercent when
-// the node is entered; web2 reads the live campaign value. A ship whose hullPoints
-// reached 0 this mission is treated as maximally damaged rather than
-// permanently removed from the roster — a deliberate simplification versus
-// full onchain permadeath semantics (see the "deliberately simpler first
-// slice" precedent in GameDisplayWeb2.tsx), repairable at the next
-// Resupply node like any other damage.
+// the node is entered; web2 reads the live campaign value.
+//
+// Who stays in the roster follows RoguelikeMatch._postWinRoster: a ship
+// still on the board (a disabled one included) keeps its final hull; one
+// that left it without being destroyed (retreated, or rammed off) rejoins
+// from 0 hull, so the floor is all it gets back (HA7-07); a ship destroyed
+// in the fight is destroyed for good (applyGameAction marked it) and leaves
+// the roster.
 //
 // On a human loss: ends the run and releases the roster (Ship.inFleet =
 // false) — a run does not survive a lost combat node.
@@ -72,11 +74,22 @@ export async function resolveRoguelikeRunIfApplicable(
 
   const game = await prisma.game.findUnique({ where: { lobbyId }, select: { state: true } });
   const state = game?.state as unknown as Web2GameDataView | undefined;
+  const onBoard = new Set([...(state?.creatorActiveShipIds ?? []), ...(state?.joinerActiveShipIds ?? [])]);
   const finalHullByShipId = new Map<number, { hullPoints: number; maxHullPoints: number }>();
   state?.shipIds.forEach((shipId, i) => {
     const attrs = state.shipAttributes[i];
-    if (attrs) finalHullByShipId.set(shipId, attrs);
+    if (!attrs) return;
+    // Left the board without being destroyed: rejoins from 0 hull.
+    finalHullByShipId.set(shipId, onBoard.has(shipId) ? attrs : { hullPoints: 0, maxHullPoints: attrs.maxHullPoints });
   });
+  const destroyedIds = new Set(
+    (
+      await prisma.ship.findMany({
+        where: { id: { in: run.roster.map((r) => r.shipId) }, destroyed: true },
+        select: { id: true },
+      })
+    ).map((s) => s.id),
+  );
 
   const node = await prisma.roguelikeNode.findUnique({
     where: { id: run.currentNodeId },
@@ -90,6 +103,9 @@ export async function resolveRoguelikeRunIfApplicable(
 
   await prisma.$transaction([
     ...run.roster.flatMap((entry) => {
+      if (destroyedIds.has(entry.shipId)) {
+        return [prisma.roguelikeRosterShip.delete({ where: { id: entry.id } })];
+      }
       const finalHull = finalHullByShipId.get(entry.shipId);
       // No final attributes for this ship: keep its stored damage untouched.
       if (!finalHull) return [];

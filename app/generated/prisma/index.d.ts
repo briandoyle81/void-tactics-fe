@@ -5761,6 +5761,7 @@ export namespace Prisma {
     constructed: boolean | null
     inFleet: boolean | null
     destroyed: boolean | null
+    recycled: boolean | null
     shipsDestroyed: number | null
     destroyedAt: Date | null
     createdAt: Date | null
@@ -5778,6 +5779,7 @@ export namespace Prisma {
     constructed: boolean | null
     inFleet: boolean | null
     destroyed: boolean | null
+    recycled: boolean | null
     shipsDestroyed: number | null
     destroyedAt: Date | null
     createdAt: Date | null
@@ -5797,6 +5799,7 @@ export namespace Prisma {
     constructed: number
     inFleet: number
     destroyed: number
+    recycled: number
     shipsDestroyed: number
     destroyedAt: number
     createdAt: number
@@ -5832,6 +5835,7 @@ export namespace Prisma {
     constructed?: true
     inFleet?: true
     destroyed?: true
+    recycled?: true
     shipsDestroyed?: true
     destroyedAt?: true
     createdAt?: true
@@ -5849,6 +5853,7 @@ export namespace Prisma {
     constructed?: true
     inFleet?: true
     destroyed?: true
+    recycled?: true
     shipsDestroyed?: true
     destroyedAt?: true
     createdAt?: true
@@ -5868,6 +5873,7 @@ export namespace Prisma {
     constructed?: true
     inFleet?: true
     destroyed?: true
+    recycled?: true
     shipsDestroyed?: true
     destroyedAt?: true
     createdAt?: true
@@ -5974,6 +5980,7 @@ export namespace Prisma {
     constructed: boolean
     inFleet: boolean
     destroyed: boolean
+    recycled: boolean
     shipsDestroyed: number
     destroyedAt: Date | null
     createdAt: Date
@@ -6012,6 +6019,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: boolean
     destroyedAt?: boolean
     createdAt?: boolean
@@ -6034,6 +6042,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: boolean
     destroyedAt?: boolean
     createdAt?: boolean
@@ -6054,6 +6063,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: boolean
     destroyedAt?: boolean
     createdAt?: boolean
@@ -6074,12 +6084,13 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: boolean
     destroyedAt?: boolean
     createdAt?: boolean
   }
 
-  export type ShipOmit<ExtArgs extends $Extensions.InternalArgs = $Extensions.DefaultArgs> = $Extensions.GetOmit<"id" | "ownerId" | "name" | "equipment" | "traits" | "cost" | "costsVersion" | "isFree" | "modifiedCount" | "shiny" | "constructed" | "inFleet" | "destroyed" | "shipsDestroyed" | "destroyedAt" | "createdAt", ExtArgs["result"]["ship"]>
+  export type ShipOmit<ExtArgs extends $Extensions.InternalArgs = $Extensions.DefaultArgs> = $Extensions.GetOmit<"id" | "ownerId" | "name" | "equipment" | "traits" | "cost" | "costsVersion" | "isFree" | "modifiedCount" | "shiny" | "constructed" | "inFleet" | "destroyed" | "recycled" | "shipsDestroyed" | "destroyedAt" | "createdAt", ExtArgs["result"]["ship"]>
   export type ShipInclude<ExtArgs extends $Extensions.InternalArgs = $Extensions.DefaultArgs> = {
     owner?: boolean | UserDefaultArgs<ExtArgs>
     roguelikeRosterEntries?: boolean | Ship$roguelikeRosterEntriesArgs<ExtArgs>
@@ -6112,6 +6123,7 @@ export namespace Prisma {
       constructed: boolean
       inFleet: boolean
       destroyed: boolean
+      recycled: boolean
       shipsDestroyed: number
       destroyedAt: Date | null
       createdAt: Date
@@ -6553,6 +6565,7 @@ export namespace Prisma {
     readonly constructed: FieldRef<"Ship", 'Boolean'>
     readonly inFleet: FieldRef<"Ship", 'Boolean'>
     readonly destroyed: FieldRef<"Ship", 'Boolean'>
+    readonly recycled: FieldRef<"Ship", 'Boolean'>
     readonly shipsDestroyed: FieldRef<"Ship", 'Int'>
     readonly destroyedAt: FieldRef<"Ship", 'DateTime'>
     readonly createdAt: FieldRef<"Ship", 'DateTime'>
@@ -38378,6 +38391,7 @@ export namespace Prisma {
     constructed: 'constructed',
     inFleet: 'inFleet',
     destroyed: 'destroyed',
+    recycled: 'recycled',
     shipsDestroyed: 'shipsDestroyed',
     destroyedAt: 'destroyedAt',
     createdAt: 'createdAt'
@@ -39140,6 +39154,7 @@ export namespace Prisma {
     constructed?: BoolFilter<"Ship"> | boolean
     inFleet?: BoolFilter<"Ship"> | boolean
     destroyed?: BoolFilter<"Ship"> | boolean
+    recycled?: BoolFilter<"Ship"> | boolean
     shipsDestroyed?: IntFilter<"Ship"> | number
     destroyedAt?: DateTimeNullableFilter<"Ship"> | Date | string | null
     createdAt?: DateTimeFilter<"Ship"> | Date | string
@@ -39161,6 +39176,7 @@ export namespace Prisma {
     constructed?: SortOrder
     inFleet?: SortOrder
     destroyed?: SortOrder
+    recycled?: SortOrder
     shipsDestroyed?: SortOrder
     destroyedAt?: SortOrderInput | SortOrder
     createdAt?: SortOrder
@@ -39185,6 +39201,7 @@ export namespace Prisma {
     constructed?: BoolFilter<"Ship"> | boolean
     inFleet?: BoolFilter<"Ship"> | boolean
     destroyed?: BoolFilter<"Ship"> | boolean
+    recycled?: BoolFilter<"Ship"> | boolean
     shipsDestroyed?: IntFilter<"Ship"> | number
     destroyedAt?: DateTimeNullableFilter<"Ship"> | Date | string | null
     createdAt?: DateTimeFilter<"Ship"> | Date | string
@@ -39206,6 +39223,7 @@ export namespace Prisma {
     constructed?: SortOrder
     inFleet?: SortOrder
     destroyed?: SortOrder
+    recycled?: SortOrder
     shipsDestroyed?: SortOrder
     destroyedAt?: SortOrderInput | SortOrder
     createdAt?: SortOrder
@@ -39233,6 +39251,7 @@ export namespace Prisma {
     constructed?: BoolWithAggregatesFilter<"Ship"> | boolean
     inFleet?: BoolWithAggregatesFilter<"Ship"> | boolean
     destroyed?: BoolWithAggregatesFilter<"Ship"> | boolean
+    recycled?: BoolWithAggregatesFilter<"Ship"> | boolean
     shipsDestroyed?: IntWithAggregatesFilter<"Ship"> | number
     destroyedAt?: DateTimeNullableWithAggregatesFilter<"Ship"> | Date | string | null
     createdAt?: DateTimeWithAggregatesFilter<"Ship"> | Date | string
@@ -41418,6 +41437,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -41439,6 +41459,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -41457,6 +41478,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -41478,6 +41500,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -41498,6 +41521,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -41515,6 +41539,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -41534,6 +41559,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -43912,6 +43938,7 @@ export namespace Prisma {
     constructed?: SortOrder
     inFleet?: SortOrder
     destroyed?: SortOrder
+    recycled?: SortOrder
     shipsDestroyed?: SortOrder
     destroyedAt?: SortOrder
     createdAt?: SortOrder
@@ -43937,6 +43964,7 @@ export namespace Prisma {
     constructed?: SortOrder
     inFleet?: SortOrder
     destroyed?: SortOrder
+    recycled?: SortOrder
     shipsDestroyed?: SortOrder
     destroyedAt?: SortOrder
     createdAt?: SortOrder
@@ -43954,6 +43982,7 @@ export namespace Prisma {
     constructed?: SortOrder
     inFleet?: SortOrder
     destroyed?: SortOrder
+    recycled?: SortOrder
     shipsDestroyed?: SortOrder
     destroyedAt?: SortOrder
     createdAt?: SortOrder
@@ -48244,6 +48273,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -48263,6 +48293,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -48830,6 +48861,7 @@ export namespace Prisma {
     constructed?: BoolFilter<"Ship"> | boolean
     inFleet?: BoolFilter<"Ship"> | boolean
     destroyed?: BoolFilter<"Ship"> | boolean
+    recycled?: BoolFilter<"Ship"> | boolean
     shipsDestroyed?: IntFilter<"Ship"> | number
     destroyedAt?: DateTimeNullableFilter<"Ship"> | Date | string | null
     createdAt?: DateTimeFilter<"Ship"> | Date | string
@@ -53032,6 +53064,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -53052,6 +53085,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -53127,6 +53161,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -53147,6 +53182,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -54395,6 +54431,7 @@ export namespace Prisma {
     constructed?: boolean
     inFleet?: boolean
     destroyed?: boolean
+    recycled?: boolean
     shipsDestroyed?: number
     destroyedAt?: Date | string | null
     createdAt?: Date | string
@@ -54587,6 +54624,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -54606,6 +54644,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string
@@ -54625,6 +54664,7 @@ export namespace Prisma {
     constructed?: BoolFieldUpdateOperationsInput | boolean
     inFleet?: BoolFieldUpdateOperationsInput | boolean
     destroyed?: BoolFieldUpdateOperationsInput | boolean
+    recycled?: BoolFieldUpdateOperationsInput | boolean
     shipsDestroyed?: IntFieldUpdateOperationsInput | number
     destroyedAt?: NullableDateTimeFieldUpdateOperationsInput | Date | string | null
     createdAt?: DateTimeFieldUpdateOperationsInput | Date | string

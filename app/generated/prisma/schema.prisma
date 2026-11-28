@@ -68,7 +68,13 @@ model Ship {
   shiny          Boolean   @default(false)
   constructed    Boolean   @default(false)
   inFleet        Boolean   @default(false)
+  // Destroyed in battle (Ships.timestampDestroyed onchain, = destroyedAt):
+  // for good. The ship stays in its owner's fleet list with destroyed art,
+  // can't join a fleet or be modified, and recycles for half the reward.
   destroyed      Boolean   @default(false)
+  // Recycled (Ships.shipBreaker burns the token): gone from every list.
+  // Kept as a row because past runs and games still reference it.
+  recycled       Boolean   @default(false)
   shipsDestroyed Int       @default(0)
   destroyedAt    DateTime?
   createdAt      DateTime  @default(now())
@@ -77,6 +83,7 @@ model Ship {
 
   @@index([ownerId])
   @@index([ownerId, destroyed])
+  @@index([ownerId, recycled])
   @@index([ownerId, createdAt])
 }
 

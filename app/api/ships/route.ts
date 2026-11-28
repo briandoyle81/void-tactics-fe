@@ -20,7 +20,7 @@ export async function GET(req: NextRequest) {
   if (idsParam) {
     const ids = idsParam.split(",").map(Number).filter((n) => !isNaN(n) && n > 0);
     const [dbShips, costsByVariant] = await Promise.all([
-      prisma.ship.findMany({ where: { id: { in: ids }, ownerId: userId!, destroyed: false } }),
+      prisma.ship.findMany({ where: { id: { in: ids }, ownerId: userId!, recycled: false } }),
       getCurrentCostsByVariant(),
     ]);
     const updatedCosts = await recalcStaleShips(dbShips, costsByVariant);
@@ -43,7 +43,9 @@ export async function GET(req: NextRequest) {
     prisma.ship.findMany({
       where: {
         ownerId: userId!,
-        destroyed: false,
+        // Ships destroyed in battle stay listed (shown destroyed, as web3
+        // lists them); recycled ones are gone.
+        recycled: false,
         ...(cursor ? { id: { lt: cursor } } : {}),
       },
       orderBy: { id: "desc" },

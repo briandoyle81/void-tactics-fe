@@ -6,6 +6,9 @@ import {
 } from "../lib/shipAttributeTables";
 import { getSpecialConfigWeb2 } from "./specialConfigWeb2";
 
+/** ShipAttributes.MIN_MOVEMENT: no ship moves fewer tiles, whatever its armor and shields. */
+export const MIN_MOVEMENT = 3;
+
 // Web2-mode counterpart to `shipAttributesCalculator.ts` — identical logic,
 // parameterized over `Web2Ship` instead of the web3 `Ship` type so the two
 // modes never need to share a type. See app/types/web2Ship.ts for why.
@@ -168,7 +171,8 @@ export function calculateAttributesFromContractsWeb2(
     gunDamage: gunDamageWithRank,
     hullPoints,
     maxHullPoints,
-    movement: Math.max(1, movementWithRank),
+    // ShipAttributes.MIN_MOVEMENT (3 since the 2026-11-26 deploy), after the rank bonus.
+    movement: Math.max(MIN_MOVEMENT, movementWithRank),
     // Capped at 100% (matches the contract — every damage-reduction
     // consumer computes `baseDamage - (baseDamage * reduction) / 100`,
     // which underflows past 100).

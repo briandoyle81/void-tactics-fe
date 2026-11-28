@@ -150,6 +150,7 @@ exports.Prisma.ShipScalarFieldEnum = {
   constructed: 'constructed',
   inFleet: 'inFleet',
   destroyed: 'destroyed',
+  recycled: 'recycled',
   shipsDestroyed: 'shipsDestroyed',
   destroyedAt: 'destroyedAt',
   createdAt: 'createdAt'

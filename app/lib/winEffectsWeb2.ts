@@ -29,13 +29,14 @@ export type { WinEffectKey };
 export interface WinEffectsSettings {
   decBonusAmount: number;
   healAboveFloorPercent: number; // applied in resolveRoguelikeRunIfApplicable, see module doc
-  healCapPercent: number; // 100 = uncapped — caps every heal effect (Repair special, win-effect heals) at this % of max HP
+  healCapPercent: number; // caps every in-battle heal (Repair, Repair Drones) at this % of max HP; a game uses the value from its start
 }
 
 export const DEFAULT_WIN_EFFECTS_SETTINGS: WinEffectsSettings = {
   decBonusAmount: 0,
   healAboveFloorPercent: 100,
-  healCapPercent: 100,
+  // Game.healCapPercent's default onchain (and app/utils/healCap.ts's HEAL_CAP_PERCENT).
+  healCapPercent: 80,
 };
 
 const cache = createTtlCache<WinEffectsSettings>(async () => {
