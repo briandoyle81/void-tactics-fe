@@ -20,6 +20,8 @@ import { AIFleetConstructorWeb2 } from "../../components/aiFleet/AIFleetConstruc
 import ShipPurchasePricesWeb2 from "../../components/ShipPurchasePricesWeb2";
 import { RewardShipsAdmin } from "../../components/rewardShips/RewardShipsAdmin";
 import { RewardShipsAdminWeb2 } from "../../components/rewardShips/RewardShipsAdminWeb2";
+import AllGames from "../../components/allGames/AllGames";
+import AllGamesWeb2 from "../../components/allGames/AllGamesWeb2";
 import { useAppMode } from "../../hooks/useAppMode";
 import { useCurrentUser } from "../../hooks/useCurrentUser";
 import {
@@ -47,10 +49,12 @@ const OPS_TAB_SLUGS: Record<OpsConsoleTab, string> = {
   "Ship Attributes": "ship-attributes",
   "Purchase Prices": "purchase-prices",
   "AI Fleet": "ai-fleet",
+  Games: "games",
   "Ship Constructor": "ship-constructor",
 };
-/** Params a tab's screen adds (Maps: the map being edited; Reward Ships: the node). */
-const OPS_CHILD_PARAMS = ["map", "node"] as const;
+/** Params a tab's screen adds (Maps: the map being edited; Reward Ships: the
+ * node; Games: the type, page, and open game). */
+const OPS_CHILD_PARAMS = ["map", "node", "kind", "page", "game", "replay"] as const;
 
 function opsTabFromSlug(slug: string | null): OpsConsoleTab | null {
   const entry = (Object.entries(OPS_TAB_SLUGS) as [OpsConsoleTab, string][]).find(([, s]) => s === slug);
@@ -83,7 +87,7 @@ function ConsoleMessage({ children }: { children: React.ReactNode }) {
 /**
  * Ops Console: the admin tools that used to sit in the player tab bar (maps,
  * AI encounters and missions, roguelike reward ships, ship attributes,
- * purchase prices). Reached
+ * purchase prices, and every player's games). Reached
  * from the header [MENU] for admin roles.
  */
 export default function OpsConsolePage() {
@@ -171,7 +175,7 @@ export default function OpsConsolePage() {
               })}
             </div>
 
-            {activeTab === "Maps" || activeTab === "Admin" || activeTab === "Reward Ships" ? (
+            {activeTab === "Maps" || activeTab === "Admin" || activeTab === "Reward Ships" || activeTab === "Games" ? (
               <div className="border border-solid p-1" style={panelStyle}>
                 {activeTab === "Maps" &&
                   (appMode === "web2" ? <MapsWeb2 /> : <Maps />)}
@@ -179,6 +183,8 @@ export default function OpsConsolePage() {
                   (appMode === "web2" ? <AdminWeb2 /> : <Admin />)}
                 {activeTab === "Reward Ships" &&
                   (appMode === "web2" ? <RewardShipsAdminWeb2 /> : <RewardShipsAdmin />)}
+                {activeTab === "Games" &&
+                  (appMode === "web2" ? <AllGamesWeb2 /> : <AllGames />)}
               </div>
             ) : (
               <div className="mx-auto max-w-7xl border-0 bg-transparent p-0 md:border md:border-solid md:bg-[var(--color-slate)] md:p-8" style={panelBorderStyle}>

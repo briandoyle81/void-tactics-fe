@@ -25,6 +25,8 @@ import { ADMIN_PATH, PLAY_PATH } from "../config/routes";
 //   tournament  open tournament (Tournaments / TournamentsWeb2)
 //   ship        ship being customized (ManageNavy / ManageNavyWeb2)
 //   node        selected node on the Operations map (replace, not push)
+//   kind, page  Ops Console › Games: game type and 1-based page (`game`
+//               and `replay` open one there too)
 //
 // Plain history.pushState: Next's App Router picks it up (useSearchParams
 // stays in sync) without a navigation or re-render of the route.

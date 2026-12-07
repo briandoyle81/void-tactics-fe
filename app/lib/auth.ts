@@ -38,3 +38,11 @@ export async function requireWeb2Admin() {
   }
   return { error: null };
 }
+
+/** True when the signed-in Google account is a web2 admin (WEB2_ADMIN_EMAILS):
+ * for read routes that let admins see any player's data (Ops Console › Games). */
+export async function isWeb2AdminSession(): Promise<boolean> {
+  const session = await getServerSession(authOptions);
+  const email = session?.user?.email;
+  return !!email && WEB2_ADMIN_EMAILS.includes(email);
+}

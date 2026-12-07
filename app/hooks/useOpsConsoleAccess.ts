@@ -17,6 +17,7 @@ export type OpsConsoleTab =
   | "Ship Attributes"
   | "Purchase Prices"
   | "AI Fleet"
+  | "Games"
   | "Ship Constructor";
 
 export const OPS_CONSOLE_TABS: readonly OpsConsoleTab[] = [
@@ -26,6 +27,7 @@ export const OPS_CONSOLE_TABS: readonly OpsConsoleTab[] = [
   "Ship Attributes",
   "Purchase Prices",
   "AI Fleet",
+  "Games",
   "Ship Constructor",
 ];
 
@@ -65,13 +67,16 @@ export function useOpsConsoleAccess() {
         case "AI Fleet":
           // Writes need isEncounterEditor; the others can build and save JSON.
           return isEncounterEditor || isMapAdmin || isOwner;
+        case "Games":
         case "Ship Constructor":
-          // A preview sandbox with no writes of its own: shown to anyone
-          // who has another tab, never the only reason to get in.
+          // Read-only (every game is public onchain; web2 admins pass
+          // isWeb2Admin above) or a preview sandbox with no writes of its
+          // own: shown to anyone who has another tab, never the only
+          // reason to get in.
           return true;
       }
     });
-    return allowed.some((tab) => tab !== "Ship Constructor") ? allowed : [];
+    return allowed.some((tab) => tab !== "Ship Constructor" && tab !== "Games") ? allowed : [];
   }, [isWeb2Admin, isMapAdmin, isOwner, isEncounterEditor, isNodeMapEditor, isShipGrantOwner, canAdminShipPurchasePrices]);
 
   return {

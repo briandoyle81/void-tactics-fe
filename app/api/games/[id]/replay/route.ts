@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "../../../../lib/prisma";
-import { requireAuth } from "../../../../lib/auth";
+import { isWeb2AdminSession, requireAuth } from "../../../../lib/auth";
 
 export async function GET(
   _req: NextRequest,
@@ -14,10 +14,10 @@ export async function GET(
   if (isNaN(gameId)) return NextResponse.json({ error: "Invalid id" }, { status: 400 });
 
   const game = await prisma.game.findFirst({
-    where: {
-      id: gameId,
-      OR: [{ player1Id: userId! }, { player2Id: userId! }],
-    },
+    // Players see their own games; web2 admins see any (Ops Console › Games).
+    where: (await isWeb2AdminSession())
+      ? { id: gameId }
+      : { id: gameId, OR: [{ player1Id: userId! }, { player2Id: userId! }] },
     select: {
       initialState: true,
       turns: {

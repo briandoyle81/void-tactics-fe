@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "../../../../lib/prisma";
-import { requireAuth } from "../../../../lib/auth";
+import { isWeb2AdminSession, requireAuth } from "../../../../lib/auth";
 import { dbShipToShip } from "../../../../lib/dbToType";
 import { stringifyWithBigint } from "../../../../lib/bigintJson";
 import type { Web2GameDataView } from "../../../../types/web2Game";
@@ -20,10 +20,10 @@ export async function GET(
   if (isNaN(gameId)) return NextResponse.json({ error: "Invalid id" }, { status: 400 });
 
   const game = await prisma.game.findFirst({
-    where: {
-      id: gameId,
-      OR: [{ player1Id: userId! }, { player2Id: userId! }],
-    },
+    // Players see their own games; web2 admins see any (Ops Console › Games).
+    where: (await isWeb2AdminSession())
+      ? { id: gameId }
+      : { id: gameId, OR: [{ player1Id: userId! }, { player2Id: userId! }] },
   });
 
   if (!game) return NextResponse.json({ error: "Not found" }, { status: 404 });
