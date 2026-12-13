@@ -23,7 +23,7 @@ import { switchWalletToAppChain } from "../utils/switchWalletChain";
 import { readRpcErrorCode } from "../utils/ensureUiChainsInWallet";
 import { HeaderAlphaBadge, HeaderDiscordLink, HeaderXLink } from "./BrandLinks";
 import { X_URL } from "../config/socialLinks";
-import { ALPHA_DISCORD_INVITE_URL, WEB2_SIGN_IN_ENABLED } from "../config/alpha";
+import { ALPHA_DISCORD_INVITE_URL, PASSKEYS_ENABLED, WEB2_SIGN_IN_ENABLED } from "../config/alpha";
 import { useFreeShipClaimStatus } from "../hooks/useFreeShipClaimStatus";
 import type { StoreSection } from "./storeSections";
 import { HudIconButton } from "./HudIconButton";
@@ -634,7 +634,8 @@ const Header: React.FC<HeaderProps> = ({ yourTurnCount, showSignIn = true }) => 
   const config = useConfig();
   const { setShowDynamicUserProfile, user: dynamicUser } = useDynamicContext();
   // Recovery codes only exist once the account has a passkey.
-  const hasPasskey = dynamicUser?.verifiedCredentials?.some((vc) => vc.format === "passkey") ?? false;
+  const hasPasskey =
+    PASSKEYS_ENABLED && (dynamicUser?.verifiedCredentials?.some((vc) => vc.format === "passkey") ?? false);
 
   const [selectedChainId, setSelectedChainIdState] = useState<number>(() => {
     if (typeof window === "undefined") return DEFAULT_CHAIN_ID;
@@ -1197,7 +1198,7 @@ const Header: React.FC<HeaderProps> = ({ yourTurnCount, showSignIn = true }) => 
                     </HeaderMenuItem>
                     {showWeb3Panel && (
                       <HeaderMenuItem
-                        title="Manage connected wallets, security, and passkeys"
+                        title="Manage connected wallets and security"
                         onClick={() => {
                           closeSettings();
                           setShowDynamicUserProfile(true);
@@ -1400,8 +1401,8 @@ const Header: React.FC<HeaderProps> = ({ yourTurnCount, showSignIn = true }) => 
           renders on every client page; Dynamic controls its own visibility
           off showDynamicUserProfile. */}
       <DynamicUserProfile />
-      <PasskeyEnablePrompt />
-      <RecoveryCodesHost />
+      {PASSKEYS_ENABLED && <PasskeyEnablePrompt />}
+      {PASSKEYS_ENABLED && <RecoveryCodesHost />}
     </header>
   );
 };

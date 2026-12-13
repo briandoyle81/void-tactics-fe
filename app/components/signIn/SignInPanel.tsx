@@ -13,7 +13,7 @@ import {
 } from "@dynamic-labs/sdk-react-core";
 import { ProviderEnum } from "@dynamic-labs/sdk-api-core";
 import { useOpenDynamicAuthFlow, usePrepareSignIn } from "../../hooks/useOpenWalletSignIn";
-import { WEB2_SIGN_IN_ENABLED } from "../../config/alpha";
+import { PASSKEYS_ENABLED, WEB2_SIGN_IN_ENABLED } from "../../config/alpha";
 import { isAnyPasskeyMarkedOnDevice } from "../../utils/passkeyPromptStorage";
 
 // The sign-in panel, shared by the play page's sign-in screen (BootScreen)
@@ -25,9 +25,9 @@ import { isAnyPasskeyMarkedOnDevice } from "../../utils/passkeyPromptStorage";
 // small link opens a notice steering the player back to the embedded wallet
 // (a browser wallet asks them to approve every move), then the browser
 // wallets Dynamic finds (useWalletOptions), with Dynamic's own modal for any
-// other wallet. A passkey signs in an account that has one
-// (useSignInWithPasskey); on a device where one was added before, it's the
-// first option. Design: the "Login Screen Redesign" canvas (2026-11-05).
+// other wallet. With PASSKEYS_ENABLED (off for now), a passkey signs in an
+// account that has one (useSignInWithPasskey); on a device where one was
+// added before, it's the first option. Design: the "Login Screen Redesign" canvas (2026-11-05).
 
 const DISPLAY_FONT = { fontFamily: "var(--font-rajdhani), 'Arial Black', sans-serif" } as const;
 const MONO_FONT = { fontFamily: "var(--font-jetbrains-mono), 'Courier New', monospace" } as const;
@@ -254,6 +254,7 @@ export function SignInPanel({
     setPasskeyFirst(isAnyPasskeyMarkedOnDevice());
   }, []);
   const passkeyEnabled =
+    PASSKEYS_ENABLED &&
     passkeySupported &&
     !!projectSettings?.providers?.some((p) => String(p.provider) === "passkey" && !!p.enabledAt);
   const showPasskeyFirst = passkeyEnabled && passkeyFirst;

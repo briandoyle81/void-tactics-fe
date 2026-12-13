@@ -47,3 +47,12 @@ export const GAS_FAUCET_ENABLED = true;
  * (and GAS_FAUCET_ENABLED to false) to bring it back.
  */
 export const GAS_SPONSORSHIP_ENABLED = false;
+
+/**
+ * Passkeys are off (also off in Dynamic's dashboard): too twitchy, and they
+ * were breaking sign-in. Off, the sign-in panel offers no passkey button,
+ * players aren't asked to add one after signing in (PasskeyEnablePrompt),
+ * and Settings has no Recovery codes item. Flip to true (and turn passkeys
+ * back on in Dynamic) to bring them back.
+ */
+export const PASSKEYS_ENABLED = false;

@@ -198,7 +198,7 @@ export default function PrivacyPolicyPage() {
               privacy terms of your wallet and network providers.
             </p>
             <p style={{ color: "var(--color-text-secondary)" }}>
-              Signing in with an email code, Google, or a passkey goes through
+              Signing in with an email code or Google goes through
               Dynamic, which creates and secures your embedded wallet. Dynamic
               receives the email address or Google account you sign in with and
               technical data about your device, as described in its own privacy
